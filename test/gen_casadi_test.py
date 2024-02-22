@@ -5243,6 +5243,69 @@ def test_subscripted_expression_for_loop_rejected():
         gen_casadi.generate(parser.parse(txt), "M")
 
 
+def _solve_component_array_outputs(txt, inputs):
+    """Solve Test for the given input values and return the values of c.z, or c[i].z, in order."""
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    known = {s.symbol.name(): s.symbol for s in casadi_model.inputs}
+    unknowns = [s.symbol for s in casadi_model.alg_states]
+    x, p = ca.veccat(*unknowns), ca.veccat(*(known[n] for n in inputs))
+    residual = ca.Function("g", [x, p], [ca.veccat(*casadi_model.equations)])
+    solution = ca.rootfinder("solve", "newton", residual)(
+        np.zeros(x.numel()), np.concatenate([np.ravel(v) for v in inputs.values()])
+    )
+    values = dict(
+        zip(
+            (s.name() for s in unknowns),
+            ca.vertsplit(solution, np.cumsum([0] + [s.numel() for s in unknowns]).tolist()),
+        )
+    )
+    names = sorted(n for n in values if re.fullmatch(r"c(\[\d+\])?\.z", n))
+    return np.concatenate([np.ravel(values[n]) for n in names]).tolist()
+
+
+@pytest.mark.parametrize(
+    "modification, expected",
+    [
+        ("y = {iy, 2 * iy}", [15, 40]),
+    ],
+)
+def test_component_array_reduction(modification, expected):
+    """A reduction over an array in an array of components reduces each element separately."""
+    txt = f"""
+        model Component
+          input Real x;
+          input Real y[2];
+          output Real z;
+        equation
+          z = x + sum(y .* y);
+        end Component;
+        model Test
+          input Real ix[2];
+          input Real iy[2];
+          Component c[2](x = ix, {modification});
+        end Test;
+    """
+    inputs = {"ix": [10, 20], "iy": [1, 2]}
+    assert _solve_component_array_outputs(txt, inputs) == pytest.approx(expected)
+
+
+def test_component_array_reduction_in_binding():
+    """A reduction in a binding in an array of components reduces each element separately."""
+    txt = """
+        model Component
+          parameter Real v[2];
+          parameter Real v_sum = sum(v);
+        end Component;
+        model Test
+          Component c[2];
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    parameters = {p.symbol.name(): p for p in casadi_model.parameters}
+    v_sum = ca.Function("v_sum", [parameters["c.v"].symbol], [parameters["c.v_sum"].value])
+    assert v_sum(ca.DM([[1, 2], [3, 4]])).full().ravel().tolist() == [3, 7]
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 

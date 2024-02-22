@@ -502,6 +502,7 @@ class Symbol(Node):
         self.inner: bool = False
         self.outer: bool = False
         self.dimensions: list[list[Expression | Primary | ComponentRef]] = [[Primary(value=None)]]
+        self.array_depth: int = 0
         self.comment: str = ""
         self.start: Expression | Primary | ComponentRef | Array = Primary(value=None)
         self.min: Expression | Primary | ComponentRef | Array = Primary(value=None)
