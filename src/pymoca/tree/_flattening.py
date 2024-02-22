@@ -270,6 +270,11 @@ def _flatten_instance(
                 elif sym_name.startswith(flat_name_prefix):
                     sym = flat_class.symbols[sym_name]
                     sym.dimensions = outer_dims + sym.dimensions
+                    sym.array_depth += sum(
+                        not (isinstance(dim, ast.Primary) and dim.value is None)
+                        for dims in outer_dims
+                        for dim in dims
+                    )
                     # Propagate outer variability to structured-component elements;
                     # the most restrictive variability wins (MLS 4.4.4.1).
                     if outer_variability is not None:
@@ -1662,6 +1667,7 @@ def _instance_to_ast_symbol(isym: InstanceSymbol) -> ast.Symbol:
         "inner",
         "outer",
         "dimensions",
+        "array_depth",
         "comment",
         "id",
         "order",

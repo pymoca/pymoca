@@ -210,6 +210,8 @@ class Generator(TreeListener):
         self.for_loops = deque()
         # Per reduction ForArray: builds the sum of its values inside the map
         self.reduction_sums = {}
+        # Array-of-components depth of the last component reference, for sum()
+        self.current_array_depth = 0
         # The constructors/reductions that are built value by value, with values of their iterator
         self.unrolled_for_arrays = {}
         self.functions = {}
@@ -434,9 +436,16 @@ class Generator(TreeListener):
             elif op == "sum" and is_reduction:
                 # The map is skipped for an empty range
                 src = ca.sum1(v).T
-            elif op == "sum":
+            elif op == "sum" and self.current_array_depth == 0:
                 # Over all elements, also those of a matrix or of a row
                 src = ca.sum1(ca.vec(v))
+            elif op == "sum" and self.current_array_depth == 1:
+                # Rows are the elements of an array of components
+                src = ca.sum2(v)
+            elif op == "sum":
+                raise NotImplementedError(
+                    f"sum() at array depth {self.current_array_depth} is not supported"
+                )
             elif op == "min":
                 src = sys.float_info.max if is_empty else ca.mmin(v)
             elif op == "max":
@@ -596,6 +605,19 @@ class Generator(TreeListener):
             src = ca.if_else(cond, expr1, src, True)
 
         self.src[tree] = src
+
+    def exitComponentRef(self, tree: ast.ComponentRef):
+        try:
+            mx = self.get_mx(tree)
+        except KeyError:
+            return
+        if not hasattr(mx, "_array_depth"):
+            return
+
+        # Keep track of how deep we are in a (potentially nested) array of components.
+        # Depending on how deep we are, the sum() operator acts on either the first
+        # or on the second dimension of CasADi matrices.
+        self.current_array_depth = mx._array_depth
 
     def exitEquation(self, tree):
         logger.debug("exitEquation")
@@ -1065,6 +1087,7 @@ class Generator(TreeListener):
         # Make a notion of the original shape, as MX is always 2D (even for 1D symbols),
         # and for nested classes we want to remember at which symbols to place indices.
         s._modelica_shape = tuple([tuple(var_shape) for var_shape in shape])
+        s._array_depth = tree.array_depth
 
         self.nodes[self.current_class][tree.name] = s
         return s
@@ -1109,6 +1132,7 @@ class Generator(TreeListener):
                     # ca.symvar call strips the _modelica_shape field from the MX variable,
                     # therefore we need to find the original MX to get the modelica shape.
                     der_s._modelica_shape = self.nodes[self.current_class][s.name()]._modelica_shape
+                    der_s._array_depth = self.nodes[self.current_class][s.name()]._array_depth
                     self.derivative[s.name()] = der_s
                     self.nodes[self.current_class][der_s.name()] = der_s
                     return der_s
@@ -1124,6 +1148,7 @@ class Generator(TreeListener):
             elif dep.name() not in self.derivative:
                 der_dep = _new_mx("der({})".format(dep.name()), dep.size())
                 der_dep._modelica_shape = self.nodes[self.current_class][dep.name()]._modelica_shape
+                der_dep._array_depth = self.nodes[self.current_class][dep.name()]._array_depth
                 self.derivative[dep.name()] = der_dep
                 self.nodes[self.current_class][der_dep.name()] = der_dep
                 return der_dep[slice_info["start"] : slice_info["stop"] : slice_info["step"]]
