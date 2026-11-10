@@ -567,6 +567,15 @@ def is_enumeration(obj: Any) -> bool:
     return getattr(obj, "enumeration", False)
 
 
+def is_external_object(obj: Any) -> bool:
+    """Return True if *obj* is an instantiated class extending ExternalObject (MLS 12.9.7)."""
+    for ext in getattr(obj, "extends", ()):
+        ref = getattr(ext, "ast_ref", None)
+        if isinstance(ref, Class) and ref.name == "ExternalObject" and isinstance(ref.parent, Tree):
+            return True
+    return False
+
+
 class ComponentClause(Node):
     def __init__(self, **kwargs):
         self.prefixes: list[str] = []
@@ -978,6 +987,10 @@ class Tree(Class):
         for name in self.BUILTIN_OPAQUE_TYPES:
             type_class = Class(name=name, type="type", parent=self)
             self.classes[name] = type_class
+        # Predefined partial base class of external objects (MLS 12.9.7)
+        self.classes["ExternalObject"] = Class(
+            name="ExternalObject", type="class", partial=True, parent=self
+        )
 
     def extend(self, other: Tree) -> None:
         self._extend(other)
