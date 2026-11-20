@@ -576,6 +576,15 @@ def is_external_object(obj: Any) -> bool:
     return False
 
 
+def count_dimensions(subscripts: list[list]) -> int:
+    """Return the number of array dimensions in subscript lists such as Symbol.dimensions."""
+    return sum(
+        dim is not None and not (isinstance(dim, Primary) and dim.value is None)
+        for dims in subscripts
+        for dim in dims
+    )
+
+
 class ComponentClause(Node):
     def __init__(self, **kwargs):
         self.prefixes: list[str] = []
