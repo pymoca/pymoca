@@ -2491,13 +2491,19 @@ def expand_connectors(node: ast.Class) -> None:
 
 
 def add_variable_value_statements(node: ast.Class) -> None:
+    """Turn the bindings of a function's non-input variables into leading statements (MLS 12.4.4)."""
     # An external function has no statements, so its bindings stay on the symbols
     if node.external is not None:
         return
+    bindings = []
     for sym in node.symbols.values():
+        # Input bindings are default arguments
+        if "input" in sym.prefixes:
+            continue
         if not (isinstance(sym.value, ast.Primary) and sym.value.value is None):
-            node.statements.append(ast.AssignmentStatement(left=[sym], right=sym.value))
+            bindings.append(ast.AssignmentStatement(left=[sym], right=sym.value))
             sym.value = ast.Primary(value=None)
+    node.statements[:0] = bindings
 
 
 class StateAnnotator(TreeListener):
