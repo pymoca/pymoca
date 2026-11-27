@@ -272,6 +272,13 @@ def test_signed_expression():
     assert len(symbols["itest"].value.expressions[1].operands) == 1
 
 
+def test_string_escapes():
+    """String literals hold the characters their escape sequences denote (MLS 2.4.6)."""
+    ast_tree = parser.parse(r'model A parameter String s = "a\\b\"c\n"; end A;', bypass_cache=True)
+    (arg,) = ast_tree.classes["A"].symbols["s"].class_modification.arguments
+    assert arg.value.modifications[0].value == 'a\\b"c\n'
+
+
 def test_unit_type():
     txt = """
         model A

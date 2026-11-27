@@ -370,6 +370,15 @@ def _type_prefixes(ctx: ModelicaParser.Type_prefixContext) -> list[str]:
     return [child.getText() for child in ctx.getChildren()]  # type: ignore[attr-defined]
 
 
+_STRING_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+_STRING_ESCAPE_RE = re.compile(r"\\(.)")
+
+
+def _unescape_string(text: str) -> str:
+    """Replace the escape sequences of a Modelica string literal (MLS 2.4.6)."""
+    return _STRING_ESCAPE_RE.sub(lambda m: _STRING_ESCAPES.get(m[1], m[1]), text)
+
+
 class ASTListener(ModelicaListener):
     def __init__(self):
         self.file_node: ModelicaFile | None = None
@@ -928,7 +937,7 @@ class ASTListener(ModelicaListener):
     def exitPrimary_string(self, ctx: ModelicaParser.Primary_stringContext):
         val = ctx.getText()
         assert val.startswith('"') and val.endswith('"')
-        self.ast[ctx] = ast.Primary(value=val[1:-1])
+        self.ast[ctx] = ast.Primary(value=_unescape_string(val[1:-1]))
 
     def exitPrimary_false(self, ctx: ModelicaParser.Primary_falseContext):
         self.ast[ctx] = ast.Primary(value=False)
