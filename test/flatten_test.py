@@ -1808,6 +1808,54 @@ def test_if_expression_binding_calls():
         assert str(flat.symbols[name].value.expressions[0].operator) == "P.f"
 
 
+@pytest.mark.parametrize(
+    "src, model, function, expected",
+    [
+        (
+            """
+            package A
+              type E = enumeration(a, b);
+              package X
+                function b
+                  input Real u; output Real y;
+                algorithm
+                  y := if E.b > E.a then u else -u;
+                end b;
+              end X;
+              model M Real x = X.b(time); end M;
+            end A;
+            """,
+            "A.M",
+            "A.X.b",
+            ["E.b", "E.a"],
+        ),
+        (
+            """
+            package Lib
+              package A package Types type E = enumeration(x, y); end Types; end A;
+              package B package Types
+                function f
+                  input Real u; output Real v;
+                algorithm
+                  v := if Lib.A.Types.E.y > Lib.A.Types.E.x then u else -u;
+                end f;
+              end Types; end B;
+              model M Real z = B.Types.f(time); end M;
+            end Lib;
+            """,
+            "Lib.M",
+            "Lib.B.Types.f",
+            ["A.Types.E.y", "A.Types.E.x"],
+        ),
+    ],
+)
+def test_function_class_reference_names(src, model, function, expected):
+    """Class references in a function body lose only the common prefix with the function."""
+    flat = tree.flatten_class(parser.parse(src), model)
+    statement = flat.functions[function].statements[-1]
+    assert [str(o) for o in statement.right.conditions[0].operands] == expected
+
+
 def test_builtin_enum_literals_are_enumeration_literals():
     """Builtin enum types (StateSelect) use EnumerationLiteral with ordinals."""
     ast_tree = ast.Tree()
