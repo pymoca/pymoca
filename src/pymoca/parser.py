@@ -761,12 +761,10 @@ class ASTListener(ModelicaListener):
             )
         else:
             # Standalone function call: f(args)
+            operands, named = self._function_call_operands(ctx.function_call_args())
             self.ast[ctx] = ast.AssignmentStatement(
                 left=[],
-                right=ast.Expression(
-                    operator=comp_ref,
-                    operands=self._function_call_operands(ctx.function_call_args()),
-                ),
+                right=ast.Expression(operator=comp_ref, operands=operands, named_operands=named),
             )
 
     def exitStatement_component_function(
@@ -787,9 +785,11 @@ class ASTListener(ModelicaListener):
                 current = None
         left.append(current)
 
+        operands, named = self._function_call_operands(ctx.function_call_args())
         right = ast.Expression(
             operator=self.ast[ctx.component_reference()],
-            operands=self._function_call_operands(ctx.function_call_args()),
+            operands=operands,
+            named_operands=named,
         )
 
         self.ast[ctx] = ast.AssignmentStatement(left=left, right=right)
@@ -956,39 +956,43 @@ class ASTListener(ModelicaListener):
         """Convert one function_argument context to an AST node (MLS §B.2.7.11).
 
         Handles both plain ``expression`` arguments and ``function name(...)``
-        partial-application arguments.  Argument names within a partial
-        application are not retained, matching the handling of ordinary
-        named arguments.
+        partial-application arguments (MLS 12.4.2.1), whose bound arguments are all named.
         """
         if isinstance(arg_ctx, ModelicaParser.Argument_functionContext):
-            named = arg_ctx.named_arguments()
-            # TODO: argument names (e.g. `A=`, `w=`) are dropped here; only
-            #       the bound value expressions are kept.  Retaining names
-            #       requires named-argument support in the AST (see also
-            #       _function_call_operands, which likewise ignores top-level
-            #       `named_arguments`).
-            operands = (
-                [
-                    self._function_argument_ast(na.function_argument())  # type: ignore[union-attr]
-                    for na in named.named_argument()  # type: ignore[union-attr]
-                ]
-                if named is not None
-                else []
-            )
             return ast.Expression(
                 operator=ast.ComponentRef.from_string(arg_ctx.name().getText()),  # type: ignore[union-attr]
-                operands=operands,
+                named_operands=self._named_arguments_ast(arg_ctx.named_arguments()),
             )
         return self.ast[arg_ctx.expression()]
 
-    def _function_call_operands(self, func_call_args_ctx):
-        """Safely extract expression operands from a function_call_args context."""
+    def _named_arguments_ast(self, named_ctx) -> dict:
+        """Return the named arguments of a named_arguments context by name, in source order."""
+        named: dict = {}
+        if named_ctx is None:
+            return named
+        for na in named_ctx.named_argument():
+            name = na.IDENT().getText()
+            if name in named:
+                raise syntax_error_from_ctx(f"Duplicate named argument {name}", na)
+            named[name] = self._function_argument_ast(na.function_argument())
+        return named
+
+    def _function_call_operands(self, func_call_args_ctx) -> tuple[list, dict]:
+        """Return the positional and named arguments of a function_call_args context."""
         func_args = func_call_args_ctx.function_arguments()
         if func_args is None:
-            return []
+            return [], {}
         if func_args.for_indices():
-            return [self._for_array_ast(func_args, reduction=True)]
-        return [self._function_argument_ast(x) for x in func_args.function_argument()]  # type: ignore[union-attr]
+            return [self._for_array_ast(func_args, reduction=True)], {}
+        positional = [self._function_argument_ast(x) for x in func_args.function_argument()]  # type: ignore[union-attr]
+        return positional, self._named_arguments_ast(func_args.named_arguments())
+
+    def _positional_operands(self, func_call_args_ctx, name: str) -> list:
+        """Return the arguments of a call of built-in *name*, which takes no named arguments."""
+        operands, named = self._function_call_operands(func_call_args_ctx)
+        if named:
+            raise syntax_error_from_ctx(f"{name}() has no named arguments", func_call_args_ctx)
+        return operands
 
     def _for_array_ast(self, func_args, reduction: bool = False) -> ast.ForArray:
         """Build the ForArray of a function_arguments context with iterators (MLS A.2.7)."""
@@ -1010,15 +1014,17 @@ class ASTListener(ModelicaListener):
     def exitPrimary_function(self, ctx: ModelicaParser.Primary_functionContext):
         # TODO: Could possible be cleaner if we let the expression in the ast bubble up.
         #       E.g. self.ast[x] below, instead of self.ast[x.expression].
+        operands, named = self._function_call_operands(ctx.function_call_args())
         self.ast[ctx] = ast.Expression(
             operator=self.ast[ctx.component_reference()],
-            operands=self._function_call_operands(ctx.function_call_args()),
+            operands=operands,
+            named_operands=named,
         )
 
     def exitPrimary_derivative(self, ctx: ModelicaParser.Primary_derivativeContext):
         self.ast[ctx] = ast.Expression(
             operator="der",
-            operands=self._function_call_operands(ctx.function_call_args()),
+            operands=self._positional_operands(ctx.function_call_args(), "der"),
         )
         # TODO 'state' is not a standard prefix;  disable this for now as it does not work
         # when differentiating states defined in superclasses.
@@ -1028,7 +1034,7 @@ class ASTListener(ModelicaListener):
     def exitPrimary_initial(self, ctx: ModelicaParser.Primary_initialContext):
         self.ast[ctx] = ast.Expression(
             operator="initial",
-            operands=self._function_call_operands(ctx.function_call_args()),
+            operands=self._positional_operands(ctx.function_call_args(), "initial"),
         )
 
     def exitPrimary_end(self, ctx: ModelicaParser.Primary_endContext):
@@ -1105,14 +1111,18 @@ class ASTListener(ModelicaListener):
         assert func_args is not None
         if func_args.for_indices():
             self.ast[ctx] = self._for_array_ast(func_args)
+        elif func_args.named_arguments() is not None:
+            raise syntax_error_from_ctx("Array constructor has no named arguments", func_args)
         else:
             v = [self.ast[x.expression()] for x in func_args.function_argument()]  # type: ignore[union-attr]
             self.ast[ctx] = ast.Array(values=v)
 
     def exitEquation_function(self, ctx: ModelicaParser.Equation_functionContext):
+        arguments, named = self._function_call_operands(ctx.function_call_args())
         self.ast[ctx] = ast.Function(
             name=ctx.name().getText(),  # type: ignore[union-attr]
-            arguments=self._function_call_operands(ctx.function_call_args()),
+            arguments=arguments,
+            named_arguments=named,
         )
 
     def exitEquation_when(self, ctx: ModelicaParser.Equation_whenContext):
