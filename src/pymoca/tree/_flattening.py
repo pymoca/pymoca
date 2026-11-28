@@ -1151,14 +1151,24 @@ class _CallArgumentNormalizer(TreeListener):
         self.skip: set[int] = set()
 
     def enterExpression(self, tree: ast.Expression) -> None:
-        if id(tree) in self.skip or not isinstance(tree.operator, str):
+        if id(tree) in self.skip:
             return
-        operands = self._match(tree.operator, tree.operands, tree.named_operands)
+        if isinstance(tree.operator, str):
+            name = tree.operator
+        elif isinstance(tree.operator, ast.ComponentRef) and not tree.operator.child:
+            name = tree.operator.name
+        else:
+            return
+        operands = self._match(name, tree.operands, tree.named_operands)
+        if operands is None:
+            operands = _match_builtin(name, tree.operands, tree.named_operands)
         if operands is not None:
             tree.operands, tree.named_operands = operands, {}
 
     def enterFunction(self, tree: ast.Function) -> None:
         arguments = self._match(tree.name, tree.arguments, tree.named_arguments)
+        if arguments is None:
+            arguments = _match_builtin(tree.name, tree.arguments, tree.named_arguments)
         if arguments is not None:
             tree.arguments, tree.named_arguments = arguments, {}
 
@@ -1207,6 +1217,77 @@ class _CallArgumentNormalizer(TreeListener):
                     f"Input {missing[0]} of {name} has neither an argument nor a default"
                 )
         return [args[s] for s in slots]
+
+
+# Marks a built-in function parameter without a default
+_REQUIRED = object()
+
+
+# The overloads of built-in functions that take named arguments, as (name, default) lists
+_BUILTIN_SIGNATURES: dict[str, list[list[tuple[str, object]]]] = {
+    # MLS 3.7.1: only the first argument is positional, the options are named
+    "String": [
+        [("x", _REQUIRED), ("minimumLength", 0), ("leftJustified", True)],
+        [("x", _REQUIRED), ("significantDigits", 6), ("minimumLength", 0), ("leftJustified", True)],
+        [("x", _REQUIRED), ("format", _REQUIRED)],
+    ],
+    # MLS 3.7.4.4
+    "homotopy": [[("actual", _REQUIRED), ("simplified", _REQUIRED)]],
+    # MLS 8.3.7
+    "assert": [
+        [
+            ("condition", _REQUIRED),
+            ("message", _REQUIRED),
+            ("level", ast.ComponentRef.from_string("AssertionLevel.error")),
+        ]
+    ],
+    # MLS 16.3
+    "Clock": [
+        [("intervalCounter", _REQUIRED), ("resolution", 1)],
+        [("interval", _REQUIRED)],
+        [("condition", _REQUIRED), ("startInterval", 0.0)],
+        [("c", _REQUIRED), ("solverMethod", _REQUIRED)],
+    ],
+}
+
+
+def _match_builtin(name: str, positional: list, named: dict) -> list | None:
+    """Return the positional arguments of a call of built-in *name* with named arguments.
+
+    Trailing optional parameters without an argument are left out, so the call keeps the
+    overload's shortest form. Returns None for calls without named arguments or of other
+    functions.
+    """
+    overloads = _BUILTIN_SIGNATURES.get(name)
+    if not named or overloads is None:
+        return None
+    for params in overloads:
+        names = [p for p, _ in params]
+        if set(named) <= set(names) and len(positional) <= len(names):
+            break
+    else:
+        raise ModelicaSemanticError(f"No overload of {name} takes arguments {', '.join(named)}")
+    args = dict(zip(names, positional))
+    for param, arg in named.items():
+        if param in args:
+            raise ModelicaSemanticError(f"Input {param} of {name} has two arguments")
+        args[param] = arg
+    last = max(i for i, (p, default) in enumerate(params) if p in args or default is _REQUIRED)
+    result = []
+    for param, default in params[: last + 1]:
+        if param in args:
+            result.append(args[param])
+        elif default is _REQUIRED:
+            raise ModelicaSemanticError(
+                f"Input {param} of {name} has neither an argument nor a default"
+            )
+        else:
+            result.append(
+                copy.deepcopy(default)
+                if isinstance(default, ast.Node)
+                else ast.Primary(value=default)
+            )
+    return result
 
 
 def _references(expr) -> list[ast.ComponentRef | InstanceSymbol]:

@@ -1432,6 +1432,57 @@ def test_named_arguments_rejected(model, match):
         parse_and_flatten_model("NamedArguments.mo", f"NamedArguments.{model}")
 
 
+def test_builtin_named_arguments():
+    """Built-in calls with named arguments become positional in the overload they name."""
+    src = """
+    model M
+      Real x, y;
+      Real h = homotopy(simplified = 0, actual = y);
+      String s = String(x, significantDigits = 3);
+      String t = String(x, leftJustified = false);
+      String u = String(x, format = "g");
+      Real c = interval(Clock(3, resolution = 10));
+      Real d = interval(Clock(condition = x > 0));
+    equation
+      assert(x > 0, "x", level = AssertionLevel.warning);
+      assert(message = "y", condition = y > 0);
+    algorithm
+      assert(y > 0, "y", level = AssertionLevel.warning);
+    end M;
+    """
+    flat = tree.flatten_class(parser.parse(src), "M")
+    calls = {str(eq.left): _call_str(eq.right) for eq in flat.equations if hasattr(eq, "left")}
+    assert calls == {
+        "h": "homotopy(y, 0)",
+        "s": "String(x, 3)",
+        "t": "String(x, 0, False)",
+        "u": "String(x, 'g')",
+        "c": "interval(Clock(3, 10))",
+        "d": "interval(Clock(>(x, 0)))",
+    }
+    asserts = [eq for eq in flat.equations if isinstance(eq, ast.Function)]
+    assert [[_call_str(a) for a in eq.arguments] for eq in asserts] == [
+        [">(x, 0)", "'x'", "AssertionLevel.warning"],
+        [">(y, 0)", "'y'"],
+    ]
+    assert not any(eq.named_arguments for eq in asserts)
+    (statement,) = flat.statements
+    assert _call_str(statement.right) == "assert(>(y, 0), 'y', AssertionLevel.warning)"
+
+
+@pytest.mark.parametrize(
+    "value, match",
+    [
+        ("homotopy(actual = 1)", "Input simplified of homotopy has neither"),
+        ("String(1, width = 2)", "No overload of String takes arguments width"),
+        ("homotopy(1, actual = 2)", "Input actual of homotopy has two arguments"),
+    ],
+)
+def test_builtin_named_arguments_rejected(value, match):
+    with pytest.raises(tree.ModelicaSemanticError, match=match):
+        tree.flatten_class(parser.parse(f"model M Real r = {value}; end M;"), "M")
+
+
 _EXTERNAL_CALL_ERRORS = """
 package P
   record R Real a; end R;

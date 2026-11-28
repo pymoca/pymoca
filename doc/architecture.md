@@ -707,6 +707,12 @@ A default is copied into the call with its references to other inputs replaced b
 arguments. Flat defaults may hold resolved `InstanceSymbol`s instead of `ComponentRef`s,
 so the copy shares instance elements rather than deep copying them.
 
+Built-in functions are not flat classes, so `_BUILTIN_SIGNATURES` lists the parameters of
+`homotopy`, `assert`, `String` and the `Clock` constructors. `String` and `Clock` are
+overloaded, so the named arguments select the overload, and `String` takes its positional
+order from the MLS 3.7.1 signature of that overload. Built-in calls without named arguments
+are left as written, and trailing optional parameters stay omitted.
+
 Left with their named arguments:
 
 - Record constructor calls (MLS 12.6), which flattening does not expand yet
