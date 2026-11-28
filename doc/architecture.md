@@ -271,6 +271,9 @@ The legacy `tree.flatten()` routes directly to this (in `__init__.py`).
 After `_flatten_instance()` returns, `flatten_instance()` runs in order:
 - `_flatten_discovered_functions()` - recursively flattens functions found during step
   1.7 (part E).
+- `_normalize_call_arguments()` - matches the positional and named arguments of each
+  call of a flat function to its inputs, and fills the other inputs from their defaults
+  (MLS 12.4.1). See [Function Call Arguments](#function-call-arguments-mls-1241).
 - `_evaluate_parameter_values()` - only when `evaluate_parameters=True`: folds parameter
   and constant values to literals.
 - **1.4 (2nd pass)** `_generate_value_equations()` - converts resolved `.value` on
@@ -690,6 +693,28 @@ Primarily this is so the intermediate connector symbols (e.g. `plug_p`) that
 `plug_p.pin` resolve. It also matters for the mutation hazard above: the walker descends
 into `_connector_type`, so the strip/restore must bracket a walk that already sees the
 fully-populated connector symbols.
+
+### Function Call Arguments (MLS 12.4.1)
+
+The flat output calls functions with positional arguments only, one per input, so
+backends need no named argument or default logic. The parser keeps named arguments in
+`Expression.named_operands` and `Function.named_arguments`, and `_normalize_call_arguments()`
+empties them once the callee is flat, since the slots and defaults come from the flat
+function. A flat function records its declared inputs in `InstanceClass.input_names`,
+because a record or function input flattens to its elements without the `input` prefix.
+
+A default is copied into the call with its references to other inputs replaced by their
+arguments. Flat defaults may hold resolved `InstanceSymbol`s instead of `ComponentRef`s,
+so the copy shares instance elements rather than deep copying them.
+
+Left with their named arguments:
+
+- Record constructor calls (MLS 12.6), which flattening does not expand yet
+- Partial applications (MLS 12.4.2.1) and records bound to a record or function input,
+  and calls that would need the default of such an input
+- Calls that would need a default referencing the scope enclosing the function, such as
+  `function g = f(k = k)` in a model with a parameter `k` (MSL `World.gravityAcceleration`)
+- Calls whose function name lookup fails during flattening
 
 ### External Functions and Objects (MLS 12.7.1, 12.9)
 

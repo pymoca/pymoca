@@ -130,6 +130,10 @@ class InstanceClass(InstanceElement, ast.Class):
     def __init__(self, **kwargs):
         # The ExtendsClause.order of an unnamed extends instance
         self.extends_order: int = 0
+        # The declared inputs of a flat function, in positional order (MLS 12.4.1)
+        self.input_names: list[str] = []
+        # Inputs of a flat function whose default references its enclosing scope
+        self.outer_default_inputs: list[str] = []
         super().__init__(**kwargs)
 
     def __repr__(self):

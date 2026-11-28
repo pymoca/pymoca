@@ -85,6 +85,7 @@ def flatten_instance(
     _flatten_instance(instance, flat_class, opts=opts)
     _register_external_objects(flat_class)
     _flatten_discovered_functions(flat_class)
+    _normalize_call_arguments(flat_class)
     if evaluate_parameters:
         _evaluate_parameter_values(flat_class)
     _generate_value_equations(flat_class)
@@ -162,7 +163,7 @@ def _flatten_instance(
     # * C. Classes and symbols are instantiated as needed (if not a fully instantiated instance)
     # * D. Classes are ignored unless needed by components
     # * E. Function calls encountered in the above are processed as needed:
-    #   - Fill the call with default arguments (section 12.4.1) (TODO)
+    #   - Fill the call with default arguments (section 12.4.1)
     #   - Look up the function in the instance tree
     #   - Recursively flatten the function call
     #   - Add to the list of functions
@@ -627,7 +628,7 @@ def _flatten_expression_crefs(
     Operands that cannot be resolved are left unchanged.
     """
     result = copy.deepcopy(expr)
-    _rewrite_operand_list(result.operands, scope, ctx)
+    _rewrite_operand(result, scope, ctx)
     return result
 
 
@@ -724,6 +725,12 @@ def _rewrite_cref_in_place(
     return cref
 
 
+def _rewrite_operand_dict(operands: dict, scope: InstanceClass, ctx: FlatteningContext) -> None:
+    """Rewrite in place every ComponentRef found in a dict of named operands."""
+    for name, operand in operands.items():
+        operands[name] = _rewrite_operand(operand, scope, ctx)
+
+
 def _rewrite_operand_list(
     operands: list,
     scope: InstanceClass,
@@ -759,6 +766,7 @@ def _rewrite_operand(operand, scope: InstanceClass, ctx: FlatteningContext):
         _rewrite_operand_list(operand, scope, ctx)
     elif isinstance(operand, ast.Expression):
         _rewrite_operand_list(operand.operands, scope, ctx)
+        _rewrite_operand_dict(operand.named_operands, scope, ctx)
     elif isinstance(operand, ast.Array):
         _rewrite_operand_list(operand.values, scope, ctx)
     elif isinstance(operand, ast.IfExpression):
@@ -961,6 +969,7 @@ def _resolve_equation_refs(
         node.right = _rewrite_operand(node.right, scope, ctx)
     elif isinstance(node, ast.Function):
         _rewrite_operand_list(node.arguments, scope, ctx)
+        _rewrite_operand_dict(node.named_arguments, scope, ctx)
     elif isinstance(node, ast.ConnectClause):
         assert ctx.prefix is not None
         _collapse_to_flat_name(node.left, ctx.prefix)
@@ -1089,6 +1098,17 @@ def _flatten_discovered_functions(flat_class: InstanceClass) -> None:
             # Same instance path as func_instance while names are resolved relative to it
             flat_func.name = func_instance.name
             _flatten_instance(func_instance, flat_func)
+            inputs = [s for s in _declared_symbols(func_instance) if "input" in s.prefixes]
+            flat_func.input_names = [s.name for s in inputs]
+            flat_func.outer_default_inputs = [
+                s.name
+                for s in inputs
+                if s.name in flat_func.symbols
+                and any(
+                    isinstance(ref, InstanceSymbol) and not any(ref is i for i in inputs)
+                    for ref in _references(flat_func.symbols[s.name].value)
+                )
+            ]
             _flatten_external_clause(func_instance, flat_func)
             _register_external_objects(flat_func)
             _flatten_derivative_annotations(func_instance, flat_func)
@@ -1102,6 +1122,162 @@ def _flatten_discovered_functions(flat_class: InstanceClass) -> None:
 
             flat_class.functions[full_name] = flat_func
             processed.add(full_name)
+
+
+def _normalize_call_arguments(flat_class: InstanceClass) -> None:
+    """Make the calls of flat functions positional, with an argument for every input."""
+    normalizer = _CallArgumentNormalizer(flat_class.functions)
+    walker = TreeWalker()
+    flat_functions = [f for f in flat_class.functions.values() if isinstance(f, InstanceClass)]
+    # Functions first, so defaults copied into a call are already normalized
+    for owner in [*flat_functions, flat_class]:
+        for sym in owner.symbols.values():
+            for attr in ("dimensions", *ast.Symbol.ATTRIBUTES):
+                walker.handle_walk(normalizer, getattr(sym, attr))
+        for section in ("equations", "initial_equations", "statements", "initial_statements"):
+            walker.handle_walk(normalizer, getattr(owner, section))
+
+
+class _CallArgumentNormalizer(TreeListener):
+    """Match the arguments of flat function calls to the inputs of the callee (MLS 12.4.1).
+
+    Calls are matched before their arguments, so a partial application (MLS 12.4.2.1) or a
+    record bound to a record or function input is never matched as a call of its own.
+    """
+
+    def __init__(self, functions: OrderedDict):
+        super().__init__()
+        self.functions = functions
+        self.skip: set[int] = set()
+
+    def enterExpression(self, tree: ast.Expression) -> None:
+        if id(tree) in self.skip or not isinstance(tree.operator, str):
+            return
+        operands = self._match(tree.operator, tree.operands, tree.named_operands)
+        if operands is not None:
+            tree.operands, tree.named_operands = operands, {}
+
+    def enterFunction(self, tree: ast.Function) -> None:
+        arguments = self._match(tree.name, tree.arguments, tree.named_arguments)
+        if arguments is not None:
+            tree.arguments, tree.named_arguments = arguments, {}
+
+    def _match(self, name: str, positional: list, named: dict) -> list | None:
+        """Return the arguments of a call of *name* by input, or None to leave the call as is."""
+        callee = self.functions.get(name)
+        if not isinstance(callee, InstanceClass) or not callee.type.endswith("function"):
+            return None
+        slots = callee.input_names
+        if len(positional) > len(slots):
+            raise ModelicaSemanticError(
+                f"Call of {name} has {len(positional)} positional arguments"
+                f" for {len(slots)} inputs"
+            )
+        args = dict(zip(slots, positional))
+        for input_name, arg in named.items():
+            if input_name not in slots:
+                raise ModelicaSemanticError(f"Function {name} has no input {input_name}")
+            if input_name in args:
+                raise ModelicaSemanticError(f"Input {input_name} of {name} has two arguments")
+            args[input_name] = arg
+        # Record and function inputs flatten to their elements and have no flat default.
+        # A default from the enclosing scope, such as a short class modification, has no
+        # name in the call.
+        structured = {s for s in slots if s not in callee.symbols}
+        self.skip.update(id(arg) for s, arg in args.items() if s in structured)
+        missing = [s for s in slots if s not in args]
+        if structured.union(callee.outer_default_inputs) & set(missing):
+            return None
+        while missing:
+            filled = False
+            for input_name in list(missing):
+                default = callee.symbols[input_name].value
+                if default is None or isinstance(default, ast.Primary) and default.value is None:
+                    continue
+                refs = _input_references(default, set(slots))
+                if refs & structured:
+                    return None
+                if refs & set(missing):
+                    continue
+                args[input_name] = _substitute_inputs(default, args)
+                missing.remove(input_name)
+                filled = True
+            if not filled:
+                raise ModelicaSemanticError(
+                    f"Input {missing[0]} of {name} has neither an argument nor a default"
+                )
+        return [args[s] for s in slots]
+
+
+def _references(expr) -> list[ast.ComponentRef | InstanceSymbol]:
+    """Return the ComponentRefs and resolved InstanceSymbols of the flat expression *expr*."""
+    refs: list[ast.ComponentRef | InstanceSymbol] = []
+
+    def visit(node) -> None:
+        if isinstance(node, (ast.ComponentRef, InstanceSymbol)):
+            refs.append(node)
+        if isinstance(node, InstanceElement):
+            return
+        if isinstance(node, (list, dict)):
+            for child in node.values() if isinstance(node, dict) else node:
+                visit(child)
+        elif isinstance(node, ast.Node):
+            for key, child in vars(node).items():
+                if key not in _BACK_REFERENCES:
+                    visit(child)
+
+    visit(expr)
+    return refs
+
+
+def _input_references(expr, inputs: set[str]) -> set[str]:
+    """Return the inputs among *inputs* that the flat expression *expr* references."""
+    refs: set[str] = set()
+    for ref in _references(expr):
+        head = ref.name.split(".", 1)[0]
+        if ref.name in inputs or head in inputs:
+            refs.add(ref.name if ref.name in inputs else head)
+    return refs
+
+
+_BACK_REFERENCES = ("parent", "parent_instance", "scope")
+
+
+def _copy_expression(node, args: dict | None = None):
+    """Copy the flat expression *node*, replacing references to the keys of *args* by copies.
+
+    Resolved instance elements are references, so they are shared, not copied.
+    """
+    if args and isinstance(node, InstanceSymbol) and node.name in args:
+        return _copy_expression(args[node.name])
+    if args and isinstance(node, ast.ComponentRef) and not node.child and node.name in args:
+        arg = _copy_expression(args[node.name])
+        if not node.indices or node.indices[0] == [None]:
+            return arg
+        if isinstance(arg, ast.ComponentRef) and arg.indices in ([], [[None]]):
+            arg.indices = node.indices
+            return arg
+        return ast.IndexedExpression(expression=arg, indices=node.indices[0])
+    if isinstance(node, InstanceElement):
+        return node
+    if isinstance(node, list):
+        return [_copy_expression(n, args) for n in node]
+    if isinstance(node, dict):
+        return {k: _copy_expression(v, args) for k, v in node.items()}
+    if isinstance(node, ast.Node):
+        new = copy.copy(node)
+        for key, value in vars(node).items():
+            if key not in _BACK_REFERENCES:
+                setattr(new, key, _copy_expression(value, args))
+        return new
+    return node
+
+
+def _substitute_inputs(default, args: dict):
+    """Return a copy of the flat input default *default* with inputs replaced by *args*."""
+    if not isinstance(default, (ast.Node, InstanceElement)):
+        return ast.Primary(value=default)
+    return _copy_expression(default, args)
 
 
 def _register_external_objects(flat: InstanceClass) -> None:
