@@ -128,6 +128,8 @@ class InstanceClass(InstanceElement, ast.Class):
     classes: dict[str, InstanceClass]  # pyright: ignore[reportIncompatibleVariableOverride]
 
     def __init__(self, **kwargs):
+        # The ExtendsClause.order of an unnamed extends instance
+        self.extends_order: int = 0
         super().__init__(**kwargs)
 
     def __repr__(self):

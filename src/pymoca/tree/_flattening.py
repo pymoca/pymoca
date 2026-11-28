@@ -187,11 +187,21 @@ def _flatten_instance(
     if opts is None:
         opts = LookupOptions()
     ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
+    pending_extends = [e for e in instance.extends if isinstance(e, InstanceClass)]
+    # Inherited formals keep their declaration position (MLS 7.1, 12.4.1, 12.6)
+    interleave_extends = instance.type.endswith(("function", "record"))
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
 
         assert isinstance(name, str)
+        while (
+            interleave_extends
+            and pending_extends
+            and pending_extends[0].extends_order <= symbol.order
+        ):
+            extends = pending_extends.pop(0)
+            _flatten_instance(extends, flat_class, guard=guard, opts=opts, prefix=prefix)
         # Steps A-D
         if name in InstanceTree.BUILTIN_TYPES and prefix:
             flat_name = prefix
@@ -294,9 +304,7 @@ def _flatten_instance(
     # 1.8 Recursively "handle" unnamed extends instances.
     # Extends must be processed before equations (step 1.7) so that inherited symbols
     # are present when equations of the current class are resolved.
-    for extends in instance.extends:  # type: ignore[attr-defined]
-        if not isinstance(extends, InstanceClass):
-            continue
+    for extends in pending_extends:
         _flatten_instance(
             extends,
             flat_class,
@@ -1423,11 +1431,17 @@ def _set_default_external_call(external: ast.ExternalClause, instance: InstanceC
 
 
 def _declared_symbols(cls: InstanceClass) -> list[InstanceSymbol]:
-    """Return the components declared in *cls* in flat order, first name wins."""
-    symbols: dict[str, InstanceSymbol] = dict(cls.symbols)  # type: ignore[arg-type]
-    for base in (e for e in cls.extends if isinstance(e, InstanceClass)):
-        for sym in _declared_symbols(base):
-            symbols.setdefault(sym.name, sym)
+    """Return the components declared in *cls* in flat order, local names win."""
+    local: dict[str, InstanceSymbol] = dict(cls.symbols)  # type: ignore[arg-type]
+    groups = [(s.order, 1, [s]) for s in local.values()] + [
+        (e.extends_order, 0, _declared_symbols(e))
+        for e in cls.extends
+        if isinstance(e, InstanceClass)
+    ]
+    symbols: dict[str, InstanceSymbol] = {}
+    for _, _, group in sorted(groups, key=lambda g: g[:2]):
+        for sym in group:
+            symbols.setdefault(sym.name, local.get(sym.name, sym))
     return list(symbols.values())
 
 

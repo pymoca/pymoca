@@ -576,6 +576,11 @@ def _instantiate_extends_list(
             target_state=target_state,
         )
         extends_list_instantiated.append(extends_instance)
+    for source, extends_instance in zip(extends_list, extends_list_instantiated):
+        if isinstance(source, ast.ExtendsClause):
+            extends_instance.extends_order = source.order
+        elif isinstance(source, InstanceClass):
+            extends_instance.extends_order = source.extends_order
 
     return extends_list_instantiated
 

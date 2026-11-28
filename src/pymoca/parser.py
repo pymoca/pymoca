@@ -398,6 +398,7 @@ class ASTListener(ModelicaListener):
         self.symbol_nodes: list[ast.Symbol] = []
         self.eq_comment: str | None = None
         self.sym_count: int = 0
+        self.extends_order: int = 0
         self.in_extends = False
         self.in_class_spec_base = False
         self.in_redeclaration = False
@@ -1191,6 +1192,7 @@ class ASTListener(ModelicaListener):
 
     def enterExtends_clause(self, ctx: ModelicaParser.Extends_clauseContext):
         self.in_extends = True
+        self.extends_order = self.sym_count
 
     def exitExtends_clause(self, ctx: ModelicaParser.Extends_clauseContext):
         if ctx.class_modification() is not None:
@@ -1201,6 +1203,7 @@ class ASTListener(ModelicaListener):
             component=self.ast[ctx.component_reference()],
             class_modification=class_modification,
             scope=self.class_node,
+            order=self.extends_order,
         )
         self.class_node.extends += [self.ast[ctx]]
 

@@ -873,6 +873,33 @@ def test_function_in_for_equation():
     )
 
 
+def test_inherited_function_inputs():
+    """Inherited inputs take positional arguments at the place of the extends (MLS 7.1, 12.4.1)."""
+    ast_tree = parser.parse(
+        """
+        model InheritedInputs
+          partial function Base
+            input Real a;
+          end Base;
+          function f
+            extends Base;
+            input Real b;
+            output Real y;
+          algorithm
+            y := a + 10 * b;
+          end f;
+          Real x;
+        equation
+          x = f(1, 2);
+        end InheritedInputs;
+        """
+    )
+    casadi_model = gen_casadi.generate(ast_tree, "InheritedInputs")
+    x = casadi_model.alg_states[0].symbol
+    (residual,) = casadi_model.equations
+    assert float(ca.evalf(ca.substitute(residual, x, 0))) == -21.0
+
+
 def test_pure_function():
     ast_tree = parser.parse(
         """

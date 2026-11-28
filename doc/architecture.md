@@ -264,7 +264,8 @@ The legacy `tree.flatten()` routes directly to this (in `__init__.py`).
   names by name lookup in the instance scope, inlining constants that get no flat
   symbol of their own, and discover function calls
 - **1.8** Recurse into unnamed extends instances (their symbols/equations are appended
-  after the locals already inserted in 1.1-1.7)
+  after the locals already inserted in 1.1-1.7, except that the symbols of functions and
+  records are inserted at the place of the extends clause)
 - **1.9** `_check_all_references_valid()` is a TODO stub
 
 After `_flatten_instance()` returns, `flatten_instance()` runs in order:
@@ -384,13 +385,15 @@ This is a result of our pre-existing `ast.Class` structure with separate
 (ordered) `dict`s for symbols, extends, equations, etc. This is a deviation from the MLS
 5.6.1.4 instantiation process under "The local contents of the element" step that says
 "empty extends-clause nodes are created and inserted into the current instance (to be
-able to preserve the declaration order of components)." This ordering deviation (local
-before inherited) remains a known limitation for functions whose inputs or outputs are
-interleaved across local declarations and an extends clause. We have kept this
-limitation for now to avoid additional significant changes on top of what is already a
-huge change. For an external function with a default call it also changes the C argument
-order: `function f input Real b; extends base; input Real c; external "C"; end f;` with
-`base` declaring `input Real a` calls `f(b, c, a)` where the spec gives `f(b, a, c)`.
+able to preserve the declaration order of components)."
+
+Functions and records are the exception, since their component order is the order of
+positional arguments (MLS 12.4.1, 12.6) and of a default external call (MLS 12.9.2). The
+parser records in `ExtendsClause.order` the position of each extends clause among the
+component declarations, instantiation copies it to `InstanceClass.extends_order`, and
+`_flatten_instance()` flattens each extends instance of a function or record just before
+the first local symbol declared after it (MLS 7.1). Model order is left as it was, since
+it only affects the order of variables in the flat output.
 
 The spec later says: "At the end, the current instance is checked whether their children
 (including children of extends-clauses) with the same name are identical and only the

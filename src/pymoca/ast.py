@@ -732,6 +732,8 @@ class ExtendsClause(Node):
         # The base class X must be resolved in the inherited scope of the enclosing
         # class, not the local scope (which already contains the redeclaration).
         self.is_class_extends: bool = False
+        # Position among the enclosing class's component declarations, as Symbol.order
+        self.order: int = 0
         super().__init__(**kwargs)
 
     def __repr__(self):

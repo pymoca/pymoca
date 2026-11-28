@@ -1368,7 +1368,7 @@ def test_external_default_call_order():
     """
     func = tree.flatten_class(parser.parse(src), "P.M").functions["P.F"]
     inputs = [s.name for s in func.symbols.values() if "input" in s.prefixes]
-    assert inputs == ["f", "b1", "b0", "b2"]
+    assert inputs == ["b0", "b1", "f", "b2"]
     assert _external_call(func) == ("F", "y", inputs)
 
 
