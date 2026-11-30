@@ -435,7 +435,7 @@ class Generator(TreeListener):
             assert n_operands >= 2
             src = _array_to_mx(self.get_mx(tree.operands[0]))
             for i in tree.operands[1:]:
-                src = ca.mtimes(src, _array_to_mx(self.get_mx(i)))
+                src = self._times(src, _array_to_mx(self.get_mx(i)))
         elif op == "transpose" and n_operands == 1:
             src = _array_to_mx(self.get_mx(tree.operands[0])).T
         elif op == "array" and n_operands == 1 and isinstance(tree.operands[0], ast.ForArray):
@@ -635,6 +635,28 @@ class Generator(TreeListener):
         )
         # A symbol outside the scope's arrays of components is not repeated with it
         return min(depth, self.scope_array_depth)
+
+    def _times(self, a, b):
+        """Return a * b, taking a scalar per element of an array of components as a scalar."""
+        a, b = ca.MX(a), ca.MX(b)
+        depth_a, depth_b = self._array_depth_of(a), self._array_depth_of(b)
+        if depth_a == depth_b == 0:
+            return ca.mtimes(a, b)
+
+        # Rows are the elements of an array of components, so a scalar per element is a column
+        def is_element_scalar(v, depth):
+            return depth >= 2 or (depth == 1 and v.is_column()) or v.is_scalar()
+
+        if not (is_element_scalar(a, depth_a) or is_element_scalar(b, depth_b)):
+            return ca.mtimes(a, b)
+        if a.is_scalar() or b.is_scalar() or (a.shape == b.shape and depth_a == depth_b):
+            return a * b
+        if not is_element_scalar(a, depth_a):
+            a, b, depth_a, depth_b = b, a, depth_b, depth_a
+        if depth_b == 0:
+            # The same vector for each element
+            return ca.mtimes(a, ca.reshape(b, 1, b.numel()))
+        return ca.repmat(a, 1, b.size2()) * b
 
     def enterSymbol(self, tree):
         self.scope_array_depth = tree.array_depth
