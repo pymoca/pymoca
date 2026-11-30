@@ -190,6 +190,26 @@ def _array_to_mx(value):
     return ca.vertcat(*rows)
 
 
+def _broadcast_over_components(value, symbol):
+    """Repeat a value for one element of an array of components over all its elements.
+
+    The parser drops `each`, so an element value is recognized by having the size of the
+    inner array. Only a vector in a one-dimensional array of components is handled.
+    """
+    shape = getattr(symbol, "_modelica_shape", None)
+    if not getattr(symbol, "_array_depth", 0) or shape is None:
+        return value
+    inner = [d for d in shape[-1] if d is not None]
+    outer = [d for dims in shape[:-1] for d in dims if d is not None]
+    if len(inner) != 1 or len(outer) != 1:
+        return value
+    if isinstance(value, list) and not any(isinstance(e, list) for e in value):
+        value = _array_to_mx(value)
+    if not isinstance(value, (ca.MX, ca.DM)) or value.numel() != inner[0] or inner[0] == 1:
+        return value
+    return ca.repmat(ca.reshape(value, 1, inner[0]), outer[0], 1)
+
+
 def _has_casadi_element(value) -> bool:
     """Return whether the (nested) list of array literal elements contains a CasADi matrix."""
     return any(
@@ -257,6 +277,7 @@ class Generator(TreeListener):
                         if isinstance(v, list) and _has_casadi_element(v) and n_dims <= 2:
                             # Lists of numbers and 3D literals stay lists, which vector expansion indexes
                             v = _array_to_mx(v)
+                        v = _broadcast_over_components(v, mx_symbol)
                         if v is not None:
                             if isinstance(v, ca.DM) and all(x == (None,) for x in modelica_shape):
                                 # Scalar numeric type that behaves like an array.
@@ -634,6 +655,8 @@ class Generator(TreeListener):
 
         src_left = ca.MX(_array_to_mx(src_left))
         src_right = ca.MX(_array_to_mx(src_right))
+        if isinstance(tree.left, ast.ComponentRef):
+            src_right = _broadcast_over_components(src_right, self.get_mx(tree.left))
 
         # According to the Modelica spec,
         # "It is possible to omit left hand side component references and/or
