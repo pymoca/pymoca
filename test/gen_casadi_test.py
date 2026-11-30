@@ -5243,6 +5243,141 @@ def test_subscripted_expression_for_loop_rejected():
         gen_casadi.generate(parser.parse(txt), "M")
 
 
+def _solve_component_array_outputs(txt, inputs):
+    """Solve Test for the given input values and return the values of c.z, or c[i].z, in order."""
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    known = {s.symbol.name(): s.symbol for s in casadi_model.inputs}
+    unknowns = [s.symbol for s in casadi_model.alg_states]
+    x, p = ca.veccat(*unknowns), ca.veccat(*(known[n] for n in inputs))
+    residual = ca.Function("g", [x, p], [ca.veccat(*casadi_model.equations)])
+    solution = ca.rootfinder("solve", "newton", residual)(
+        np.zeros(x.numel()), np.concatenate([np.ravel(v) for v in inputs.values()])
+    )
+    values = {
+        s.name(): ca.reshape(v, s.shape).full()
+        for s, v in zip(
+            unknowns,
+            ca.vertsplit(solution, np.cumsum([0] + [s.numel() for s in unknowns]).tolist()),
+        )
+    }
+    names = sorted(n for n in values if re.fullmatch(r"c(\[\d+\])?\.z", n))
+    return np.concatenate([values[n].ravel() for n in names]).tolist()
+
+
+@pytest.mark.parametrize(
+    "y_type, equation, expected",
+    [
+        ("Real", "z = x * y", [10, 21]),
+        ("Real[2]", "z = x * y", [10, 14, 15, 21]),
+        ("Real[2]", "z = y * x", [10, 14, 15, 21]),
+        ("Real[2]", "z = x * {1, 2}", [2, 4, 3, 6]),
+    ],
+)
+def test_component_array_scalar_product(y_type, equation, expected):
+    """A product with a scalar in an array of components holds for each element (MLS 10.6.4)."""
+    z_type = "Real" if y_type == "Real" else "Real[2]"
+    txt = f"""
+        model Component
+          input Real x;
+          input {y_type} y;
+          output {z_type} z;
+        equation
+          {equation};
+        end Component;
+        model Test
+          input Real ix[2];
+          input Real iy[2];
+          Component c[2](x = ix, {"y = iy" if y_type == "Real" else "each y = {5, 7}"});
+        end Test;
+    """
+    assert _solve_component_array_outputs(txt, {"ix": [2, 3], "iy": [5, 7]}) == pytest.approx(
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    "modification, expected",
+    [
+        ("y = {iy, 2 * iy}", [15, 40]),
+        ("each y = iy", [15, 25]),
+    ],
+)
+def test_component_array_reduction(modification, expected):
+    """A reduction over an array in an array of components reduces each element separately."""
+    txt = f"""
+        model Component
+          input Real x;
+          input Real y[2];
+          output Real z;
+        equation
+          z = x + sum(y .* y);
+        end Component;
+        model Test
+          input Real ix[2];
+          input Real iy[2];
+          Component c[2](x = ix, {modification});
+        end Test;
+    """
+    inputs = {"ix": [10, 20], "iy": [1, 2]}
+    assert _solve_component_array_outputs(txt, inputs) == pytest.approx(expected)
+
+
+def test_component_array_reduction_in_binding():
+    """A reduction in a binding in an array of components reduces each element separately."""
+    txt = """
+        model Component
+          parameter Real v[2];
+          parameter Real v_sum = sum(v);
+        end Component;
+        model Test
+          Component c[2];
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    parameters = {p.symbol.name(): p for p in casadi_model.parameters}
+    v_sum = ca.Function("v_sum", [parameters["c.v"].symbol], [parameters["c.v_sum"].value])
+    assert v_sum(ca.DM([[1, 2], [3, 4]])).full().ravel().tolist() == [3, 7]
+
+
+def test_component_array_declaration_value():
+    """A declaration value in an array of components is given to each element."""
+    txt = """
+        model Component
+          parameter Integer v[3] = {1, 2, 3};
+          parameter Integer v_sum = sum(v .* v);
+        end Component;
+        model Test
+          Component c[2];
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    casadi_model.simplify({"replace_parameter_values": True})
+    values = {
+        p.symbol.name(): np.array(ca.evalf(p.value)).ravel().tolist()
+        for p in casadi_model.parameters
+    }
+    assert values["c.v_sum"] == [14, 14]
+
+
+def test_component_array_reduction_of_member():
+    """A reduction over a member of an array of components covers the right dimensions."""
+    txt = """
+        model Component
+          parameter Integer v[3] = {1, 2, 3};
+        end Component;
+        model Test
+          Component c[2];
+          parameter Integer x = sum(2 * c[1].v);
+          parameter Integer y = sum(2 * c.v[1]);
+          parameter Integer z = sum(2 * c.v);
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    casadi_model.simplify({"replace_parameter_values": True})
+    values = {p.symbol.name(): float(ca.evalf(p.value)) for p in casadi_model.parameters}
+    assert [values["x"], values["y"], values["z"]] == [12, 4, 24]
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 

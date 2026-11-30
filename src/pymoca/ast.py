@@ -300,6 +300,8 @@ class Equation(Node):
             Expression | Primary | ComponentRef | list[Expression | Primary | ComponentRef] | None
         ) = None
         self.comment: str = ""
+        # Number of arrays of components the equation is repeated over
+        self.array_depth: int = 0
         super().__init__(**kwargs)
 
     def __repr__(self):
@@ -502,6 +504,7 @@ class Symbol(Node):
         self.inner: bool = False
         self.outer: bool = False
         self.dimensions: list[list[Expression | Primary | ComponentRef]] = [[Primary(value=None)]]
+        self.array_depth: int = 0
         self.comment: str = ""
         self.start: Expression | Primary | ComponentRef | Array = Primary(value=None)
         self.min: Expression | Primary | ComponentRef | Array = Primary(value=None)

@@ -190,6 +190,26 @@ def _array_to_mx(value):
     return ca.vertcat(*rows)
 
 
+def _broadcast_over_components(value, symbol):
+    """Repeat a value for one element of an array of components over all its elements.
+
+    The parser drops `each`, so an element value is recognized by having the size of the
+    inner array. Only a vector in a one-dimensional array of components is handled.
+    """
+    shape = getattr(symbol, "_modelica_shape", None)
+    if not getattr(symbol, "_array_depth", 0) or shape is None:
+        return value
+    inner = [d for d in shape[-1] if d is not None]
+    outer = [d for dims in shape[:-1] for d in dims if d is not None]
+    if len(inner) != 1 or len(outer) != 1:
+        return value
+    if isinstance(value, list) and not any(isinstance(e, list) for e in value):
+        value = _array_to_mx(value)
+    if not isinstance(value, (ca.MX, ca.DM)) or value.numel() != inner[0] or inner[0] == 1:
+        return value
+    return ca.repmat(ca.reshape(value, 1, inner[0]), outer[0], 1)
+
+
 def _has_casadi_element(value) -> bool:
     """Return whether the (nested) list of array literal elements contains a CasADi matrix."""
     return any(
@@ -210,6 +230,8 @@ class Generator(TreeListener):
         self.for_loops = deque()
         # Per reduction ForArray: builds the sum of its values inside the map
         self.reduction_sums = {}
+        # Array-of-components depth of the equation or symbol being generated, for sum()
+        self.scope_array_depth = 0
         # The constructors/reductions that are built value by value, with values of their iterator
         self.unrolled_for_arrays = {}
         self.functions = {}
@@ -255,6 +277,7 @@ class Generator(TreeListener):
                         if isinstance(v, list) and _has_casadi_element(v) and n_dims <= 2:
                             # Lists of numbers and 3D literals stay lists, which vector expansion indexes
                             v = _array_to_mx(v)
+                        v = _broadcast_over_components(v, mx_symbol)
                         if v is not None:
                             if isinstance(v, ca.DM) and all(x == (None,) for x in modelica_shape):
                                 # Scalar numeric type that behaves like an array.
@@ -412,7 +435,7 @@ class Generator(TreeListener):
             assert n_operands >= 2
             src = _array_to_mx(self.get_mx(tree.operands[0]))
             for i in tree.operands[1:]:
-                src = ca.mtimes(src, _array_to_mx(self.get_mx(i)))
+                src = self._times(src, _array_to_mx(self.get_mx(i)))
         elif op == "transpose" and n_operands == 1:
             src = _array_to_mx(self.get_mx(tree.operands[0])).T
         elif op == "array" and n_operands == 1 and isinstance(tree.operands[0], ast.ForArray):
@@ -434,9 +457,14 @@ class Generator(TreeListener):
             elif op == "sum" and is_reduction:
                 # The map is skipped for an empty range
                 src = ca.sum1(v).T
-            elif op == "sum":
+            elif op == "sum" and (depth := self._array_depth_of(v)) == 0:
                 # Over all elements, also those of a matrix or of a row
                 src = ca.sum1(ca.vec(v))
+            elif op == "sum" and depth == 1:
+                # Rows are the elements of an array of components
+                src = ca.sum2(v)
+            elif op == "sum":
+                raise NotImplementedError(f"sum() at array depth {depth} is not supported")
             elif op == "min":
                 src = sys.float_info.max if is_empty else ca.mmin(v)
             elif op == "max":
@@ -597,6 +625,45 @@ class Generator(TreeListener):
 
         self.src[tree] = src
 
+    def _array_depth_of(self, v):
+        """Return the number of arrays of components that v is repeated over."""
+        if not isinstance(v, ca.MX):
+            return 0
+        symbols = self.nodes[self.current_class]
+        depth = max(
+            (getattr(symbols.get(s.name()), "_array_depth", 0) for s in ca.symvar(v)), default=0
+        )
+        # A symbol outside the scope's arrays of components is not repeated with it
+        return min(depth, self.scope_array_depth)
+
+    def _times(self, a, b):
+        """Return a * b, taking a scalar per element of an array of components as a scalar."""
+        a, b = ca.MX(a), ca.MX(b)
+        depth_a, depth_b = self._array_depth_of(a), self._array_depth_of(b)
+        if depth_a == depth_b == 0:
+            return ca.mtimes(a, b)
+
+        # Rows are the elements of an array of components, so a scalar per element is a column
+        def is_element_scalar(v, depth):
+            return depth >= 2 or (depth == 1 and v.is_column()) or v.is_scalar()
+
+        if not (is_element_scalar(a, depth_a) or is_element_scalar(b, depth_b)):
+            return ca.mtimes(a, b)
+        if a.is_scalar() or b.is_scalar() or (a.shape == b.shape and depth_a == depth_b):
+            return a * b
+        if not is_element_scalar(a, depth_a):
+            a, b, depth_a, depth_b = b, a, depth_b, depth_a
+        if depth_b == 0:
+            # The same vector for each element
+            return ca.mtimes(a, ca.reshape(b, 1, b.numel()))
+        return ca.repmat(a, 1, b.size2()) * b
+
+    def enterSymbol(self, tree):
+        self.scope_array_depth = tree.array_depth
+
+    def enterEquation(self, tree):
+        self.scope_array_depth = tree.array_depth
+
     def exitEquation(self, tree):
         logger.debug("exitEquation")
 
@@ -612,6 +679,8 @@ class Generator(TreeListener):
 
         src_left = ca.MX(_array_to_mx(src_left))
         src_right = ca.MX(_array_to_mx(src_right))
+        if isinstance(tree.left, ast.ComponentRef):
+            src_right = _broadcast_over_components(src_right, self.get_mx(tree.left))
 
         # According to the Modelica spec,
         # "It is possible to omit left hand side component references and/or
@@ -1065,6 +1134,7 @@ class Generator(TreeListener):
         # Make a notion of the original shape, as MX is always 2D (even for 1D symbols),
         # and for nested classes we want to remember at which symbols to place indices.
         s._modelica_shape = tuple([tuple(var_shape) for var_shape in shape])
+        s._array_depth = tree.array_depth
 
         self.nodes[self.current_class][tree.name] = s
         return s
@@ -1109,6 +1179,7 @@ class Generator(TreeListener):
                     # ca.symvar call strips the _modelica_shape field from the MX variable,
                     # therefore we need to find the original MX to get the modelica shape.
                     der_s._modelica_shape = self.nodes[self.current_class][s.name()]._modelica_shape
+                    der_s._array_depth = self.nodes[self.current_class][s.name()]._array_depth
                     self.derivative[s.name()] = der_s
                     self.nodes[self.current_class][der_s.name()] = der_s
                     return der_s
@@ -1124,6 +1195,7 @@ class Generator(TreeListener):
             elif dep.name() not in self.derivative:
                 der_dep = _new_mx("der({})".format(dep.name()), dep.size())
                 der_dep._modelica_shape = self.nodes[self.current_class][dep.name()]._modelica_shape
+                der_dep._array_depth = self.nodes[self.current_class][dep.name()]._array_depth
                 self.derivative[dep.name()] = der_dep
                 self.nodes[self.current_class][der_dep.name()] = der_dep
                 return der_dep[slice_info["start"] : slice_info["stop"] : slice_info["step"]]
