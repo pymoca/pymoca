@@ -244,6 +244,8 @@ def _flatten_instance(
         else:
             # 1.6 Recursively "handle" non-simple types
             symbols_before_recursive = set(flat_class.symbols.keys())
+            n_equations_before = len(flat_class.equations)
+            n_initial_equations_before = len(flat_class.initial_equations)
             assert isinstance(flat_symbol.type, InstanceClass)
             _flatten_instance(
                 flat_symbol.type,
@@ -263,6 +265,15 @@ def _flatten_instance(
             outer_variability = next(
                 (p for p in _VARIABILITY_ORDER if p in flat_symbol.prefixes), None
             )
+            outer_array_depth = sum(
+                not (isinstance(dim, ast.Primary) and dim.value is None)
+                for dims in outer_dims
+                for dim in dims
+            )
+            _add_equation_array_depth(flat_class.equations[n_equations_before:], outer_array_depth)
+            _add_equation_array_depth(
+                flat_class.initial_equations[n_initial_equations_before:], outer_array_depth
+            )
             for sym_name in new_sym_names:
                 if sym_name == flat_name:
                     # A collapsed builtin leaf has no array-ness of its own
@@ -270,11 +281,7 @@ def _flatten_instance(
                 elif sym_name.startswith(flat_name_prefix):
                     sym = flat_class.symbols[sym_name]
                     sym.dimensions = outer_dims + sym.dimensions
-                    sym.array_depth += sum(
-                        not (isinstance(dim, ast.Primary) and dim.value is None)
-                        for dims in outer_dims
-                        for dim in dims
-                    )
+                    sym.array_depth += outer_array_depth
                     # Propagate outer variability to structured-component elements;
                     # the most restrictive variability wins (MLS 4.4.4.1).
                     if outer_variability is not None:
@@ -1270,6 +1277,18 @@ def _evaluate_parameter_values(flat_class: InstanceClass) -> None:
             sym.value = folded
 
 
+def _add_equation_array_depth(equations: list, depth: int) -> None:
+    """Add depth to the array depth of the equations, including nested ones."""
+    for eq in equations:
+        if isinstance(eq, ast.Equation):
+            eq.array_depth += depth
+        elif isinstance(eq, ast.ForEquation):
+            _add_equation_array_depth(eq.equations, depth)
+        elif isinstance(eq, (ast.IfEquation, ast.WhenEquation)):
+            for block in eq.blocks:
+                _add_equation_array_depth(block, depth)
+
+
 def _generate_value_equations(flat_class: InstanceClass) -> None:
     """Convert resolved value modifications to equations (MLS 5.6.2 step 1.4).
 
@@ -1306,6 +1325,7 @@ def _generate_value_equations(flat_class: InstanceClass) -> None:
             ast.Equation(
                 left=ast.ComponentRef(name=flat_name),
                 right=rhs,
+                array_depth=sym.array_depth,
             )
         )
         sym.value = ast.Primary(value=None)
