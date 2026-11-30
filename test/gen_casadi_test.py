@@ -5267,6 +5267,7 @@ def _solve_component_array_outputs(txt, inputs):
     "modification, expected",
     [
         ("y = {iy, 2 * iy}", [15, 40]),
+        ("each y = iy", [15, 25]),
     ],
 )
 def test_component_array_reduction(modification, expected):
@@ -5304,6 +5305,26 @@ def test_component_array_reduction_in_binding():
     parameters = {p.symbol.name(): p for p in casadi_model.parameters}
     v_sum = ca.Function("v_sum", [parameters["c.v"].symbol], [parameters["c.v_sum"].value])
     assert v_sum(ca.DM([[1, 2], [3, 4]])).full().ravel().tolist() == [3, 7]
+
+
+def test_component_array_declaration_value():
+    """A declaration value in an array of components is given to each element."""
+    txt = """
+        model Component
+          parameter Integer v[3] = {1, 2, 3};
+          parameter Integer v_sum = sum(v .* v);
+        end Component;
+        model Test
+          Component c[2];
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    casadi_model.simplify({"replace_parameter_values": True})
+    values = {
+        p.symbol.name(): np.array(ca.evalf(p.value)).ravel().tolist()
+        for p in casadi_model.parameters
+    }
+    assert values["c.v_sum"] == [14, 14]
 
 
 if __name__ == "__main__":
