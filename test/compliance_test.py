@@ -119,7 +119,11 @@ FLATTENING_CATEGORIES = [
     "Redeclare/Flattening",
 ]
 
-ALL_CATEGORIES = NAME_LOOKUP_CATEGORIES + FLATTENING_CATEGORIES
+FUNCTION_CATEGORIES = [
+    "Functions/Calls",
+]
+
+ALL_CATEGORIES = NAME_LOOKUP_CATEGORIES + FLATTENING_CATEGORIES + FUNCTION_CATEGORIES
 
 
 def discover_compliance_files(subdirectory):
@@ -367,6 +371,31 @@ _VALUE_CHECK_WIP = {
 }
 for _model, _reason in _VALUE_CHECK_WIP.items():
     KNOWN_FAILURES[_model] = _reason
+
+# Value check failures: the asserted variable is bound to a function call result
+_FUNCTION_VALUE_MODELS = [
+    "ModelicaCompliance.Functions.Calls." + n
+    for n in [
+        "CallDefaultArguments",
+        "CallMultiResults",
+        "CallMultiResultsAssignment",
+        "CallMultiResultsWithOmittedOutput",
+        "CallMultiResultsWithOmittedOutput1",
+        "CallNamedAndPositionalArguments",
+        "CallNamedArguments",
+        "CallNamedArgumentsAssignment",
+        "CallPositionalArguments",
+        "CallPositionalArgumentsAssignment",
+    ]
+]
+for _model in _FUNCTION_VALUE_MODELS:
+    KNOWN_FAILURES[_model] = "Value check: function calls are not evaluated during flattening"
+
+# shouldPass=false models that need the vectorization rules of MLS 12.4.6
+for _name in ["VectorizationMultiInputIllegal", "VectorizationMultiOutput"]:
+    KNOWN_FAILURES["ModelicaCompliance.Functions.Calls.Vectorization." + _name] = (
+        "shouldPass=false: pymoca does not check vectorized calls (MLS 12.4.6)"
+    )
 
 # Flattening or value check failures
 _FLATTEN_WIP = {

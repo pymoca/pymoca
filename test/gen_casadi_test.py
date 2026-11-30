@@ -693,6 +693,14 @@ def test_external_object_dependencies():
 
 
 @needs_compiler
+def test_external_object_named_arguments():
+    """Constructors and external functions take named arguments (MLS 12.4.1, 12.9.7)."""
+    casadi_model = _generate_external_object_model("NamedArguments")
+    y = casadi_model.alg_states[0].symbol
+    assert float(ca.evalf(ca.substitute(casadi_model.equations[0], y, 0))) == -2.5
+
+
+@needs_compiler
 def test_external_objects():
     """A model's external objects live as long as the Model (MLS 12.9.7)."""
     casadi_model = _generate_external_object_model("Table")
@@ -871,6 +879,58 @@ def test_function_in_for_equation():
     np.testing.assert_array_equal(
         -np.array(ca.evalf(ca.substitute(residual, x, 0))).ravel(), [20, 40, 60]
     )
+
+
+def test_inherited_function_inputs():
+    """Inherited inputs take positional arguments at the place of the extends (MLS 7.1, 12.4.1)."""
+    ast_tree = parser.parse(
+        """
+        model InheritedInputs
+          partial function Base
+            input Real a;
+          end Base;
+          function f
+            extends Base;
+            input Real b;
+            output Real y;
+          algorithm
+            y := a + 10 * b;
+          end f;
+          Real x;
+        equation
+          x = f(1, 2);
+        end InheritedInputs;
+        """
+    )
+    casadi_model = gen_casadi.generate(ast_tree, "InheritedInputs")
+    x = casadi_model.alg_states[0].symbol
+    (residual,) = casadi_model.equations
+    assert float(ca.evalf(ca.substitute(residual, x, 0))) == -21.0
+
+
+def test_named_function_arguments():
+    """Named arguments and defaults fill the inputs of a Modelica function (MLS 12.4.1)."""
+    ast_tree = parser.parse(
+        """
+        model NamedCall
+          function f
+            input Real a;
+            input Real b;
+            input Real c = a + b;
+            output Real y;
+          algorithm
+            y := a + 10 * b + 100 * c;
+          end f;
+          Real x;
+        equation
+          x = f(b = 2, a = 1);
+        end NamedCall;
+        """
+    )
+    casadi_model = gen_casadi.generate(ast_tree, "NamedCall")
+    x = casadi_model.alg_states[0].symbol
+    (residual,) = casadi_model.equations
+    assert float(ca.evalf(ca.substitute(residual, x, 0))) == -321.0
 
 
 def test_pure_function():

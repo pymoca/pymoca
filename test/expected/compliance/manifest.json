@@ -3,6 +3,74 @@
   "library": "Modelica-Compliance",
   "models": [
     {
+      "name": "ModelicaCompliance.Functions.Calls.CallDefaultArguments",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallEmptyResult",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallMultiResults",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallMultiResultsAssignment",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallMultiResultsWithOmittedOutput",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallMultiResultsWithOmittedOutput1",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallMultiResultsWithOmittedOutput2",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallNamedAndPositionalArguments",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallNamedArguments",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallNamedArgumentsAssignment",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallPositionalArguments",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.CallPositionalArgumentsAssignment",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.Vectorization.VectorizationMultiInput",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.Vectorization.VectorizationMultiInputIllegal",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.Vectorization.VectorizationMultiOutput",
+      "should_pass": false
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.Vectorization.VectorizationMultidim",
+      "should_pass": true
+    },
+    {
+      "name": "ModelicaCompliance.Functions.Calls.Vectorization.VectorizationSimple",
+      "should_pass": true
+    },
+    {
       "name": "ModelicaCompliance.Inheritance.Flattening.BaseClassWithReplaceableElement",
       "should_pass": true
     },
@@ -521,7 +589,8 @@
       "Scoping/Visibility",
       "Inheritance/Flattening",
       "Modification/Flattening",
-      "Redeclare/Flattening"
+      "Redeclare/Flattening",
+      "Functions/Calls"
     ]
   },
   "sha": "9734eb101c1adf3bc59ee2ec999e53fffbc13f4b"

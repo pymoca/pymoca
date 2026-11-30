@@ -280,11 +280,16 @@ class Expression(Node):
         self.operands: list[
             Expression | Primary | ComponentRef | Array | IfExpression | ForArray
         ] = []
+        # Named call arguments in source order, matched to inputs by flattening (MLS 12.4.1)
+        self.named_operands: dict[
+            str, Expression | Primary | ComponentRef | Array | IfExpression | ForArray
+        ] = {}
         super().__init__(**kwargs)
 
     def __repr__(self):
-        return "{}(operator={!r}, operands={!r})".format(
-            type(self).__name__, self.operator, self.operands
+        named = f", named_operands={self.named_operands!r}" if self.named_operands else ""
+        return "{}(operator={!r}, operands={!r}{})".format(
+            type(self).__name__, self.operator, self.operands, named
         )
 
 
@@ -475,12 +480,15 @@ class Function(Node):
     def __init__(self, **kwargs):
         self.name: str = ""
         self.arguments: list[Expression | Primary | ComponentRef | Array] = []
+        # Named call arguments in source order, matched to inputs by flattening (MLS 12.4.1)
+        self.named_arguments: dict[str, Expression | Primary | ComponentRef | Array] = {}
         self.comment: str = ""
         super().__init__(**kwargs)
 
     def __repr__(self):
-        return "{}(name={!r}, arguments={!r})".format(
-            type(self).__name__, self.name, self.arguments
+        named = f", named_arguments={self.named_arguments!r}" if self.named_arguments else ""
+        return "{}(name={!r}, arguments={!r}{})".format(
+            type(self).__name__, self.name, self.arguments, named
         )
 
 
@@ -732,6 +740,8 @@ class ExtendsClause(Node):
         # The base class X must be resolved in the inherited scope of the enclosing
         # class, not the local scope (which already contains the redeclaration).
         self.is_class_extends: bool = False
+        # Position among the enclosing class's component declarations, as Symbol.order
+        self.order: int = 0
         super().__init__(**kwargs)
 
     def __repr__(self):

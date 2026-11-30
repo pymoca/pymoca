@@ -1368,8 +1368,119 @@ def test_external_default_call_order():
     """
     func = tree.flatten_class(parser.parse(src), "P.M").functions["P.F"]
     inputs = [s.name for s in func.symbols.values() if "input" in s.prefixes]
-    assert inputs == ["f", "b1", "b0", "b2"]
+    assert inputs == ["b0", "b1", "f", "b2"]
     assert _external_call(func) == ("F", "y", inputs)
+
+
+def _call_str(expr):
+    """Return a flat expression as a string with every operator in call form."""
+    if isinstance(expr, ast.IndexedExpression):
+        return "{}[{}]".format(_call_str(expr.expression), ", ".join(map(_call_str, expr.indices)))
+    if isinstance(expr, ast.Expression):
+        assert not expr.named_operands
+        return "{}({})".format(expr.operator, ", ".join(_call_str(o) for o in expr.operands))
+    if isinstance(expr, ast.Array):
+        return "{" + ", ".join(_call_str(v) for v in expr.values) + "}"
+    if isinstance(expr, ast.ComponentRef) and expr.indices not in ([], [[None]]):
+        return "{}[{}]".format(expr.name, ", ".join(map(_call_str, expr.indices[0])))
+    return repr(expr.value) if isinstance(expr, ast.Primary) else str(expr)
+
+
+def test_named_arguments():
+    """Calls become positional, with defaults for the inputs without an argument (MLS 12.4.1)."""
+    flat = parse_and_flatten_model("NamedArguments.mo", "NamedArguments.M")
+    calls = {str(eq.left): _call_str(eq.right) for eq in flat.equations}
+    f = "NamedArguments.f"
+    assert calls == {
+        "named": f"{f}(u, 1, 3)",
+        "mixed": f"{f}(u, *(2, u), 5)",
+        "positional": f"{f}(u, *(2, u), 3)",
+        "defaultOfInput": f"{f}(u, *(2, u), 6)",
+        "alias": "NamedArguments.smooth_switch(u, 7, 4)",
+        "inheritedInput": "NamedArguments.inherited(u, 8)",
+        "arrayInput": "NamedArguments.arrayDefault({1, 2, 3}, size({1, 2, 3}, 1))",
+        "inFunction": "NamedArguments.callsNamed(u)",
+        "indexedArray": "NamedArguments.second({4, 5}, {4, 5}[2])",
+        "indexedComponent": "NamedArguments.second(p, p[2])",
+    }
+    (statement,) = flat.functions["NamedArguments.callsNamed"].statements
+    assert _call_str(statement.right) == f"{f}(u, *(2, u), 0)"
+
+    flat = parse_and_flatten_model("NamedArguments.mo", "NamedArguments.Constructor")
+    value = flat.symbols["t"].value
+    assert _call_str(value) == "NamedArguments.Table.constructor('', 'a')"
+
+    # A default from the enclosing model has no name in the call, so the call is kept
+    flat = parse_and_flatten_model("NamedArguments.mo", "NamedArguments.EnclosingDefault")
+    call = flat.equations[0].right
+    assert not call.operands
+    assert {k: v.value for k, v in call.named_operands.items()} == {"y": 1, "x": 3}
+
+
+@pytest.mark.parametrize(
+    "model, match",
+    [
+        ("UnknownName", "Function NamedArguments.f has no input w"),
+        ("TwiceFilled", "Input x of NamedArguments.f has two arguments"),
+        ("MissingInput", "Input x of NamedArguments.f has neither an argument nor a default"),
+        ("TooManyPositional", "has 4 positional arguments for 3 inputs"),
+    ],
+)
+def test_named_arguments_rejected(model, match):
+    """Each input slot is filled exactly once, by an argument or its default (MLS 12.4.1)."""
+    with pytest.raises(tree.ModelicaSemanticError, match=match):
+        parse_and_flatten_model("NamedArguments.mo", f"NamedArguments.{model}")
+
+
+def test_builtin_named_arguments():
+    """Built-in calls with named arguments become positional in the overload they name."""
+    src = """
+    model M
+      Real x, y;
+      Real h = homotopy(simplified = 0, actual = y);
+      String s = String(x, significantDigits = 3);
+      String t = String(x, leftJustified = false);
+      String u = String(x, format = "g");
+      Real c = interval(Clock(3, resolution = 10));
+      Real d = interval(Clock(condition = x > 0));
+    equation
+      assert(x > 0, "x", level = AssertionLevel.warning);
+      assert(message = "y", condition = y > 0);
+    algorithm
+      assert(y > 0, "y", level = AssertionLevel.warning);
+    end M;
+    """
+    flat = tree.flatten_class(parser.parse(src), "M")
+    calls = {str(eq.left): _call_str(eq.right) for eq in flat.equations if hasattr(eq, "left")}
+    assert calls == {
+        "h": "homotopy(y, 0)",
+        "s": "String(x, 3)",
+        "t": "String(x, 0, False)",
+        "u": "String(x, 'g')",
+        "c": "interval(Clock(3, 10))",
+        "d": "interval(Clock(>(x, 0)))",
+    }
+    asserts = [eq for eq in flat.equations if isinstance(eq, ast.Function)]
+    assert [[_call_str(a) for a in eq.arguments] for eq in asserts] == [
+        [">(x, 0)", "'x'", "AssertionLevel.warning"],
+        [">(y, 0)", "'y'"],
+    ]
+    assert not any(eq.named_arguments for eq in asserts)
+    (statement,) = flat.statements
+    assert _call_str(statement.right) == "assert(>(y, 0), 'y', AssertionLevel.warning)"
+
+
+@pytest.mark.parametrize(
+    "value, match",
+    [
+        ("homotopy(actual = 1)", "Input simplified of homotopy has neither"),
+        ("String(1, width = 2)", "No overload of String takes arguments width"),
+        ("homotopy(1, actual = 2)", "Input actual of homotopy has two arguments"),
+    ],
+)
+def test_builtin_named_arguments_rejected(value, match):
+    with pytest.raises(tree.ModelicaSemanticError, match=match):
+        tree.flatten_class(parser.parse(f"model M Real r = {value}; end M;"), "M")
 
 
 _EXTERNAL_CALL_ERRORS = """

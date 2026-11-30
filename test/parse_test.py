@@ -14,9 +14,11 @@ import time
 from pathlib import Path
 
 from conftest_parse import (
+    COMPLIANCE_DIR,
     MODEL_DIR,
     MSL4_DIR,
     _flush,
+    parse_dir_files,
     parse_model_files,
 )
 
@@ -1086,7 +1088,7 @@ def test_function_partial_application():
     assert partial.operator.to_tuple() == ("f",)
     assert partial.operands == []
 
-    # `function f(a=p, b=q)` — names are dropped, bound value expressions kept
+    # `function f(a=p, b=q)` keeps the bound arguments by name
     mf2 = parser.parse(
         "model B\n"
         "  parameter Real p = 1;\n"
@@ -1100,11 +1102,85 @@ def test_function_partial_application():
     assert isinstance(partial2, ast.Expression)
     assert isinstance(partial2.operator, ast.ComponentRef)
     assert partial2.operator.to_tuple() == ("f",)
-    assert len(partial2.operands) == 2  # a=p, b=q → [p, q]
-    assert isinstance(partial2.operands[0], ast.ComponentRef)
-    assert partial2.operands[0].name == "p"
-    assert isinstance(partial2.operands[1], ast.ComponentRef)
-    assert partial2.operands[1].name == "q"
+    assert partial2.operands == []
+    assert {k: v.name for k, v in partial2.named_operands.items()} == {"a": "p", "b": "q"}
+
+
+def _call_arguments(call):
+    """Return a call's positional and named arguments as Python values or names."""
+
+    def value(arg):
+        if isinstance(arg, ast.Primary):
+            return arg.value
+        if isinstance(arg, ast.Array):
+            return [value(v) for v in arg.values]
+        return str(arg)
+
+    if isinstance(call, ast.Function):
+        positional, named = call.arguments, call.named_arguments
+    else:
+        positional, named = call.operands, call.named_operands
+    return [value(a) for a in positional], {k: value(v) for k, v in named.items()}
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("CallNamedArguments", ([], {"A": [1, 2, 3, 4], "x": 21})),
+        ("CallNamedAndPositionalArguments", ([[1, 2, 3, 4]], {"x": 21})),
+        ("CallNamedArgumentsAssignment", ([], {"A": [1, 2, 3, 4], "x": 21})),
+    ],
+)
+def test_named_arguments_compliance(model, expected):
+    """Named arguments of a call are kept by name, after the positional ones (MLS 12.4.1)."""
+    library = parse_dir_files(COMPLIANCE_DIR, f"Functions/Calls/{model}.mo")
+    cls = library.classes["ModelicaCompliance"].classes["Functions"].classes["Calls"]
+    model_class = cls.classes[model]
+    if model_class.equations:
+        call = model_class.equations[0].right
+    else:
+        call = model_class.statements[0].right
+    assert _call_arguments(call) == expected
+
+
+def test_named_arguments():
+    """Every form of call keeps its named arguments in source order (MLS 12.4.1)."""
+    mf = parser.parse(
+        """
+        model A
+          Real x = f(1, c=3, b=2);
+          Real y;
+        equation
+          g(y, b=x);
+        algorithm
+          (x, y) := h(a=1);
+          k(b=y);
+        end A;
+        """,
+        bypass_cache=True,
+    )
+    cls = mf.classes["A"]
+    binding = _sym_value_expr(cls.symbols["x"])
+    assert _call_arguments(binding) == ([1], {"c": 3, "b": 2})
+    assert list(binding.named_operands) == ["c", "b"]
+    assert _call_arguments(cls.equations[0]) == (["y"], {"b": "x"})
+    assert _call_arguments(cls.statements[0].right) == ([], {"a": 1})
+    assert _call_arguments(cls.statements[1].right) == ([], {"b": "y"})
+
+
+@pytest.mark.parametrize(
+    "value, match",
+    [
+        ("f(a=1, a=2)", "Duplicate named argument a"),
+        ("{1, a=2}", "Array constructor has no named arguments"),
+        ("der(x=1)", "der\\(\\) has no named arguments"),
+        ("g(function f(a=1, a=2))", "Duplicate named argument a"),
+    ],
+)
+def test_named_arguments_rejected(value, match):
+    """Duplicate names and names where no input slots exist are syntax errors (MLS 12.4.1)."""
+    with pytest.raises(parser.ModelicaSyntaxError, match=match):
+        parser.parse(f"model A Real x = {value}; end A;", bypass_cache=True)
 
 
 @pytest.mark.parametrize(

@@ -264,12 +264,16 @@ The legacy `tree.flatten()` routes directly to this (in `__init__.py`).
   names by name lookup in the instance scope, inlining constants that get no flat
   symbol of their own, and discover function calls
 - **1.8** Recurse into unnamed extends instances (their symbols/equations are appended
-  after the locals already inserted in 1.1-1.7)
+  after the locals already inserted in 1.1-1.7, except that the symbols of functions and
+  records are inserted at the place of the extends clause)
 - **1.9** `_check_all_references_valid()` is a TODO stub
 
 After `_flatten_instance()` returns, `flatten_instance()` runs in order:
 - `_flatten_discovered_functions()` - recursively flattens functions found during step
   1.7 (part E).
+- `_normalize_call_arguments()` - matches the positional and named arguments of each
+  call of a flat function to its inputs, and fills the other inputs from their defaults
+  (MLS 12.4.1). See [Function Call Arguments](#function-call-arguments-mls-1241).
 - `_evaluate_parameter_values()` - only when `evaluate_parameters=True`: folds parameter
   and constant values to literals.
 - **1.4 (2nd pass)** `_generate_value_equations()` - converts resolved `.value` on
@@ -384,13 +388,15 @@ This is a result of our pre-existing `ast.Class` structure with separate
 (ordered) `dict`s for symbols, extends, equations, etc. This is a deviation from the MLS
 5.6.1.4 instantiation process under "The local contents of the element" step that says
 "empty extends-clause nodes are created and inserted into the current instance (to be
-able to preserve the declaration order of components)." This ordering deviation (local
-before inherited) remains a known limitation for functions whose inputs or outputs are
-interleaved across local declarations and an extends clause. We have kept this
-limitation for now to avoid additional significant changes on top of what is already a
-huge change. For an external function with a default call it also changes the C argument
-order: `function f input Real b; extends base; input Real c; external "C"; end f;` with
-`base` declaring `input Real a` calls `f(b, c, a)` where the spec gives `f(b, a, c)`.
+able to preserve the declaration order of components)."
+
+Functions and records are the exception, since their component order is the order of
+positional arguments (MLS 12.4.1, 12.6) and of a default external call (MLS 12.9.2). The
+parser records in `ExtendsClause.order` the position of each extends clause among the
+component declarations, instantiation copies it to `InstanceClass.extends_order`, and
+`_flatten_instance()` flattens each extends instance of a function or record just before
+the first local symbol declared after it (MLS 7.1). Model order is left as it was, since
+it only affects the order of variables in the flat output.
 
 The spec later says: "At the end, the current instance is checked whether their children
 (including children of extends-clauses) with the same name are identical and only the
@@ -687,6 +693,34 @@ Primarily this is so the intermediate connector symbols (e.g. `plug_p`) that
 `plug_p.pin` resolve. It also matters for the mutation hazard above: the walker descends
 into `_connector_type`, so the strip/restore must bracket a walk that already sees the
 fully-populated connector symbols.
+
+### Function Call Arguments (MLS 12.4.1)
+
+The flat output calls functions with positional arguments only, one per input, so
+backends need no named argument or default logic. The parser keeps named arguments in
+`Expression.named_operands` and `Function.named_arguments`, and `_normalize_call_arguments()`
+empties them once the callee is flat, since the slots and defaults come from the flat
+function. A flat function records its declared inputs in `InstanceClass.input_names`,
+because a record or function input flattens to its elements without the `input` prefix.
+
+A default is copied into the call with its references to other inputs replaced by their
+arguments. Flat defaults may hold resolved `InstanceSymbol`s instead of `ComponentRef`s,
+so the copy shares instance elements rather than deep copying them.
+
+Built-in functions are not flat classes, so `_BUILTIN_SIGNATURES` lists the parameters of
+`homotopy`, `assert`, `String` and the `Clock` constructors. `String` and `Clock` are
+overloaded, so the named arguments select the overload, and `String` takes its positional
+order from the MLS 3.7.1 signature of that overload. Built-in calls without named arguments
+are left as written, and trailing optional parameters stay omitted.
+
+Left with their named arguments:
+
+- Record constructor calls (MLS 12.6), which flattening does not expand yet
+- Partial applications (MLS 12.4.2.1) and records bound to a record or function input,
+  and calls that would need the default of such an input
+- Calls that would need a default referencing the scope enclosing the function, such as
+  `function g = f(k = k)` in a model with a parameter `k` (MSL `World.gravityAcceleration`)
+- Calls whose function name lookup fails during flattening
 
 ### External Functions and Objects (MLS 12.7.1, 12.9)
 

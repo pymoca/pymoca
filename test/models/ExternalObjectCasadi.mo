@@ -162,6 +162,12 @@ package ExternalObjectCasadi
     Real y = interpolateShifted(s, 1.5);
   end DependentObjects;
 
+  model NamedArguments
+    parameter MyTable t = MyTable(vals = {0, 1, 2, 3, 4});
+    parameter Shifted s = Shifted(shift = 1, table = t);
+    Real y = interpolateShifted(u = 1.5, shifted = s);
+  end NamedArguments;
+
   model CyclicObject
     parameter MyTable t = MyTable({interpolateMyTable(t, 1), 1, 2, 3, 4});
     Real y = interpolateMyTable(t, 1.5);
