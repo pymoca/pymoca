@@ -230,8 +230,8 @@ class Generator(TreeListener):
         self.for_loops = deque()
         # Per reduction ForArray: builds the sum of its values inside the map
         self.reduction_sums = {}
-        # Array-of-components depth of the last component reference, for sum()
-        self.current_array_depth = 0
+        # Array-of-components depth of the equation or symbol being generated, for sum()
+        self.scope_array_depth = 0
         # The constructors/reductions that are built value by value, with values of their iterator
         self.unrolled_for_arrays = {}
         self.functions = {}
@@ -457,16 +457,14 @@ class Generator(TreeListener):
             elif op == "sum" and is_reduction:
                 # The map is skipped for an empty range
                 src = ca.sum1(v).T
-            elif op == "sum" and self.current_array_depth == 0:
+            elif op == "sum" and (depth := self._array_depth_of(v)) == 0:
                 # Over all elements, also those of a matrix or of a row
                 src = ca.sum1(ca.vec(v))
-            elif op == "sum" and self.current_array_depth == 1:
+            elif op == "sum" and depth == 1:
                 # Rows are the elements of an array of components
                 src = ca.sum2(v)
             elif op == "sum":
-                raise NotImplementedError(
-                    f"sum() at array depth {self.current_array_depth} is not supported"
-                )
+                raise NotImplementedError(f"sum() at array depth {depth} is not supported")
             elif op == "min":
                 src = sys.float_info.max if is_empty else ca.mmin(v)
             elif op == "max":
@@ -627,18 +625,22 @@ class Generator(TreeListener):
 
         self.src[tree] = src
 
-    def exitComponentRef(self, tree: ast.ComponentRef):
-        try:
-            mx = self.get_mx(tree)
-        except KeyError:
-            return
-        if not hasattr(mx, "_array_depth"):
-            return
+    def _array_depth_of(self, v):
+        """Return the number of arrays of components that v is repeated over."""
+        if not isinstance(v, ca.MX):
+            return 0
+        symbols = self.nodes[self.current_class]
+        depth = max(
+            (getattr(symbols.get(s.name()), "_array_depth", 0) for s in ca.symvar(v)), default=0
+        )
+        # A symbol outside the scope's arrays of components is not repeated with it
+        return min(depth, self.scope_array_depth)
 
-        # Keep track of how deep we are in a (potentially nested) array of components.
-        # Depending on how deep we are, the sum() operator acts on either the first
-        # or on the second dimension of CasADi matrices.
-        self.current_array_depth = mx._array_depth
+    def enterSymbol(self, tree):
+        self.scope_array_depth = tree.array_depth
+
+    def enterEquation(self, tree):
+        self.scope_array_depth = tree.array_depth
 
     def exitEquation(self, tree):
         logger.debug("exitEquation")

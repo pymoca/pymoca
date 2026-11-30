@@ -5327,6 +5327,25 @@ def test_component_array_declaration_value():
     assert values["c.v_sum"] == [14, 14]
 
 
+def test_component_array_reduction_of_member():
+    """A reduction over a member of an array of components covers the right dimensions."""
+    txt = """
+        model Component
+          parameter Integer v[3] = {1, 2, 3};
+        end Component;
+        model Test
+          Component c[2];
+          parameter Integer x = sum(2 * c[1].v);
+          parameter Integer y = sum(2 * c.v[1]);
+          parameter Integer z = sum(2 * c.v);
+        end Test;
+    """
+    casadi_model = gen_casadi.generate(parser.parse(txt), "Test")
+    casadi_model.simplify({"replace_parameter_values": True})
+    values = {p.symbol.name(): float(ca.evalf(p.value)) for p in casadi_model.parameters}
+    assert [values["x"], values["y"], values["z"]] == [12, 4, 24]
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 

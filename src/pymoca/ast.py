@@ -300,6 +300,8 @@ class Equation(Node):
             Expression | Primary | ComponentRef | list[Expression | Primary | ComponentRef] | None
         ) = None
         self.comment: str = ""
+        # Number of arrays of components the equation is repeated over
+        self.array_depth: int = 0
         super().__init__(**kwargs)
 
     def __repr__(self):
