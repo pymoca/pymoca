@@ -5253,14 +5253,46 @@ def _solve_component_array_outputs(txt, inputs):
     solution = ca.rootfinder("solve", "newton", residual)(
         np.zeros(x.numel()), np.concatenate([np.ravel(v) for v in inputs.values()])
     )
-    values = dict(
-        zip(
-            (s.name() for s in unknowns),
+    values = {
+        s.name(): ca.reshape(v, s.shape).full()
+        for s, v in zip(
+            unknowns,
             ca.vertsplit(solution, np.cumsum([0] + [s.numel() for s in unknowns]).tolist()),
         )
-    )
+    }
     names = sorted(n for n in values if re.fullmatch(r"c(\[\d+\])?\.z", n))
-    return np.concatenate([np.ravel(values[n]) for n in names]).tolist()
+    return np.concatenate([values[n].ravel() for n in names]).tolist()
+
+
+@pytest.mark.parametrize(
+    "y_type, equation, expected",
+    [
+        ("Real", "z = x * y", [10, 21]),
+        ("Real[2]", "z = x * y", [10, 14, 15, 21]),
+        ("Real[2]", "z = y * x", [10, 14, 15, 21]),
+        ("Real[2]", "z = x * {1, 2}", [2, 4, 3, 6]),
+    ],
+)
+def test_component_array_scalar_product(y_type, equation, expected):
+    """A product with a scalar in an array of components holds for each element (MLS 10.6.4)."""
+    z_type = "Real" if y_type == "Real" else "Real[2]"
+    txt = f"""
+        model Component
+          input Real x;
+          input {y_type} y;
+          output {z_type} z;
+        equation
+          {equation};
+        end Component;
+        model Test
+          input Real ix[2];
+          input Real iy[2];
+          Component c[2](x = ix, {"y = iy" if y_type == "Real" else "each y = {5, 7}"});
+        end Test;
+    """
+    assert _solve_component_array_outputs(txt, {"ix": [2, 3], "iy": [5, 7]}) == pytest.approx(
+        expected
+    )
 
 
 @pytest.mark.parametrize(
