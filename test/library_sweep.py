@@ -9,11 +9,13 @@ backend. Model names come from the suite's discovery manifest::
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import sys
 import time
 import traceback
-from multiprocessing import Pool
+from multiprocessing.connection import wait
+from typing import Any
 
 try:
     import resource  # Unix only.
@@ -62,9 +64,9 @@ def _peak_rss_mb() -> float:
     """Process peak resident set size in MB.
 
     ru_maxrss is a process-lifetime high-water mark, so this is per-model only
-    when the process is short-lived: the parallel --forked path recycles
-    each worker after one model (maxtasksperchild=1). In serial mode or with
-    the default tree reuse the process is long-lived and the peak spans many models.
+    when the process is short-lived: --forked recycles each worker after one
+    model. With the default tree reuse a worker is long-lived and the peak spans
+    many models.
     """
     if resource is not None:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -81,8 +83,8 @@ def _peak_rss_mb() -> float:
 def _process_one(model_name: str) -> tuple:
     """Process one model; return (status, message, elapsed_s, peak_rss_mb).
 
-    peak_rss_mb is the whole process's peak RSS. With --forked
-    (maxtasksperchild=1) each worker handles one model, so the peak reflects the
+    peak_rss_mb is the whole process's peak RSS. With --forked each worker
+    handles one model, so the peak reflects the
     tree parse plus that model; heavy models read above the ~constant tree baseline.
     """
     verb = "translating" if _translator == "casadi" else "flattening"
@@ -140,9 +142,118 @@ def _process_one(model_name: str) -> tuple:
 def _default_jobs() -> int:
     # Parallel by default; peak memory scales with the worker count (one parsed
     # tree per worker). Leave a quarter of the CPUs free
-    # for other work, matching the xdist policy in conftest. Pass -j 1 for a serial
-    # in-process run when reproducing ordering-dependent bugs.
+    # for other work, matching the xdist policy in conftest. Pass -j 1 to run every
+    # model in order in one worker when reproducing ordering-dependent bugs.
     return max(1, (os.cpu_count() or 1) * 3 // 4)
+
+
+def _footprint_mb(pid: int) -> float:
+    """Memory of process `pid` in MB, counting compressed and swapped pages on macOS.
+
+    RSS alone drops as macOS compresses pages under memory pressure, hiding growth.
+    """
+    if sys.platform == "darwin":
+        import ctypes
+
+        # struct rusage_info_v0: 16-byte uuid, then uint64 fields; ri_phys_footprint is the 8th.
+        info = (ctypes.c_uint64 * 12)()
+        if ctypes.CDLL("libc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0:
+            return info[9] / 2**20
+    import psutil
+
+    try:
+        return psutil.Process(pid).memory_info().rss / 2**20
+    except psutil.NoSuchProcess:
+        return 0.0
+
+
+def _total_memory_mb() -> int:
+    import psutil
+
+    return psutil.virtual_memory().total // 2**20
+
+
+def _worker_loop(conn, initargs: list) -> None:
+    _worker_init(*initargs)
+    conn.send(None)  # Ready.
+    while (model_name := conn.recv()) is not None:
+        conn.send(_process_one(model_name) + (model_name,))
+
+
+def _supervised_results(model_names: list, jobs: int, initargs: list, recycle: bool, max_mb: int):
+    """Yield (status, message, elapsed_s, peak_rss_mb, model_name) for each model.
+
+    Each worker process runs one model at a time. The parent kills a worker whose
+    memory passes `max_mb` (0 = no limit) and reports status "memory" for its model,
+    since a runaway model can take down the machine before it fails on its own.
+    """
+    verb = "translating" if initargs[2] == "casadi" else "flattening"
+    starting: dict[Any, multiprocessing.Process] = {}
+    idle: list[tuple[Any, multiprocessing.Process]] = []
+    busy: dict[Any, tuple] = {}  # conn -> (process, model_name, start time)
+
+    def start() -> None:
+        conn, child_conn = multiprocessing.Pipe()
+        process = multiprocessing.Process(
+            target=_worker_loop, args=(child_conn, initargs), daemon=True
+        )
+        process.start()
+        child_conn.close()
+        starting[conn] = process
+
+    def stop(conn, process, kill: bool = False) -> None:
+        if kill or not process.is_alive():
+            process.kill()
+        else:
+            conn.send(None)
+        process.join()
+        conn.close()
+
+    pending = list(reversed(model_names))
+    for _ in range(min(jobs, len(model_names))):
+        start()
+    try:
+        while pending or busy:
+            while idle and pending:
+                conn, process = idle.pop()
+                conn.send(pending[-1])
+                busy[conn] = (process, pending.pop(), time.perf_counter())
+            for conn, (process, model_name, t0) in list(busy.items()):
+                footprint = _footprint_mb(process.pid) if max_mb else 0.0
+                if footprint > max_mb > 0:
+                    del busy[conn]
+                    stop(conn, process, kill=True)
+                    elapsed = time.perf_counter() - t0
+                    message = f"Error {verb} {model_name}: MemoryError: exceeded {max_mb} MB"
+                    yield ("memory", message, elapsed, footprint, model_name)
+                    start()
+            ready: list[Any] = wait([*starting, *busy], timeout=0.5)
+            for conn in ready:
+                if conn in starting:
+                    process = starting.pop(conn)
+                    try:
+                        conn.recv()
+                    except EOFError:
+                        raise RuntimeError(f"sweep worker failed to start ({process.exitcode})")
+                    idle.append((conn, process))
+                    continue
+                process, model_name, t0 = busy.pop(conn)
+                try:
+                    yield conn.recv()
+                except EOFError:
+                    elapsed = time.perf_counter() - t0
+                    message = f"Error {verb} {model_name}: worker exited ({process.exitcode})"
+                    yield ("error", message, elapsed, 0.0, model_name)
+                if recycle or not process.is_alive():
+                    stop(conn, process)
+                    start()
+                else:
+                    idle.append((conn, process))
+    finally:
+        for conn, process in [*idle, *starting.items()]:
+            stop(conn, process, kill=True)
+        for conn, (process, _, _) in busy.items():
+            stop(conn, process, kill=True)
 
 
 def sweep(
@@ -153,54 +264,56 @@ def sweep(
     reuse_tree: bool = True,
     translator: str | None = None,
     options: dict | None = None,
+    max_mb: int = 0,
 ) -> int:
-    """Run every selected model of a suite and return the number of failures."""
+    """Run every selected model of a suite and return the number of failures.
+
+    A model that exceeds `max_mb` in a worker is retried in fresh workers with
+    more memory each: two workers sharing half the machine's memory, then one
+    worker with all of that half.
+    """
     assert suite.discovery is not None
-    path = suite.discovery.modelicapath()
+    initargs = [suite.discovery.modelicapath(), reuse_tree, translator, options]
     model_names = manifest_models(suite.discovery)
     if filters:
         model_names = [n for n in model_names if any(f in n for f in filters)]
     if omits:
         model_names = [n for n in model_names if not any(o in n for o in omits)]
+    half_mb = _total_memory_mb() // 2
+    retry_stages = [
+        (n, half_mb // n) for n in (2, 1) if max_mb and n <= jobs and half_mb // n > max_mb
+    ]
 
     num_success = 0
     num_error = 0
+    retry: list[str] = []
+    done = 0
     wall_t0 = time.perf_counter()
 
-    pool = None
-    if jobs == 1:
-        # Serial: initialize worker state in-process so ordering bugs remain reproducible.
-        _worker_init(path, reuse_tree, translator, options)
-        results = map(_process_one, model_names)
-    else:
-        # maxtasksperchild=1 recycles each worker after one model, returning its
-        # memory to the OS - the cross-platform (spawn or fork) equivalent of the
-        # pytest --forked path. Tree reuse (the default) opts out of recycling to
-        # keep the parsed tree warm across models, trading memory for speed.
-        pool = Pool(
-            processes=jobs,
-            initializer=_worker_init,
-            initargs=[path, reuse_tree, translator, options],
-            maxtasksperchild=None if reuse_tree else 1,
-        )
-        results = pool.imap_unordered(_process_one, model_names)
-
-    total_models = len(model_names)
-    done = 0
-    try:
-        for status, message, elapsed, peak_rss in results:
+    def report(results, retry_mb: int):
+        nonlocal num_success, num_error, done
+        for status, message, elapsed, peak_rss, model_name in results:
+            if status == "memory" and retry_mb:
+                retry.append(model_name)
+                print(f"Retrying with {retry_mb} MB: {message}", flush=True)
+                continue
             done += 1
-            suffix = f"  [{elapsed:.2f}s {peak_rss:.0f}MB]"
-            print(message + suffix, flush=True)
-            print(f"[{done}/{total_models}]", end="\r", file=sys.stderr, flush=True)
+            print(f"{message}  [{elapsed:.2f}s {peak_rss:.0f}MB]", flush=True)
+            print(f"[{done}/{len(model_names)}]", end="\r", file=sys.stderr, flush=True)
             if status == "success":
                 num_success += 1
             else:
                 num_error += 1
-    finally:
-        if pool is not None:
-            pool.close()
-            pool.join()
+
+    # Recycling a worker after each model returns its memory to the OS, like pytest
+    # --forked. Tree reuse (the default) keeps the parsed tree warm across models,
+    # trading memory for speed.
+    limits = [mb for _, mb in retry_stages] + [0]
+    report(_supervised_results(model_names, jobs, initargs, not reuse_tree, max_mb), limits[0])
+    for (stage_jobs, stage_mb), retry_mb in zip(retry_stages, limits[1:]):
+        models = retry[:]
+        retry.clear()
+        report(_supervised_results(models, stage_jobs, initargs, True, stage_mb), retry_mb)
 
     wall_elapsed = time.perf_counter() - wall_t0
     total = num_success + num_error
@@ -247,6 +360,15 @@ def main(argv=None) -> int:
         help="recycle each worker after one model so all memory returns to the OS like pytest --forked",
     )
     ap.add_argument(
+        "--max-mb",
+        type=int,
+        metavar="MB",
+        help="kill a worker once it uses more than MB and retry its model with fewer "
+        "workers and more memory each, up to one worker with half the machine's memory "
+        "(default: half the memory split across workers; "
+        "0 = no limit)",
+    )
+    ap.add_argument(
         "-t",
         "--translator",
         dest="translator",
@@ -281,6 +403,7 @@ def main(argv=None) -> int:
         reuse_tree=not args.forked,
         translator=args.translator,
         options=cli_options,
+        max_mb=_total_memory_mb() // 2 // args.jobs if args.max_mb is None else args.max_mb,
     )
     return 1 if num_error else 0
 
