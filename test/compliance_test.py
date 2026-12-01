@@ -188,12 +188,14 @@ DISCOVERY = LibraryDiscovery(
 # No cases: this suite regenerates a discovery manifest, not golden fingerprints.
 # Not sweepable: library_sweep flattens from one shared tree, which would drop
 # the per-file Icons.mo merge and the shouldPass expectations.
-SUITE = LibrarySuite(
-    expected_dir=EXPECTED_DIR,
-    cases=[],
-    discovery=DISCOVERY,
-    sweepable=False,
-)
+SUITES = {
+    "compliance": LibrarySuite(
+        expected_dir=EXPECTED_DIR,
+        cases=[],
+        discovery=DISCOVERY,
+        sweepable=False,
+    )
+}
 
 
 @pytest.mark.compliance

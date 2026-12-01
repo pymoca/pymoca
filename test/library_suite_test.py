@@ -4,9 +4,11 @@ import json
 import math
 
 from library_suite import (
+    LibraryDiscovery,
     assert_fingerprint_matches,
     assert_objective_close,
     compare_csv,
+    discover_models,
     suite_names,
 )
 
@@ -67,3 +69,19 @@ def test_objective_fallback_rejects_non_numeric_cell(tmp_path):
 def test_sweep_cli_offers_only_sweepable_suites():
     assert "compliance" not in suite_names(sweepable=True)
     assert "rtc_tools" not in suite_names(sweepable=True)
+
+
+def test_discovery_rule_selects_example_packages(tmp_path):
+    (tmp_path / "Lib.mo").write_text(
+        "package Lib\n"
+        "  package Examples model A end A; end Examples;\n"
+        "  package Validation model B end B; end Validation;\n"
+        "  package Tests model C end C; end Tests;\n"
+        "end Lib;\n"
+    )
+    (tmp_path / "Other.mo").write_text(
+        "package Other package Validation model D end D; end Validation; end Other;\n"
+    )
+    rule = {"example_packages": ["Examples", "Validation"], "packages": ["Lib"]}
+    discovery = LibraryDiscovery("Lib", tmp_path, tmp_path / "manifest.json", rule=rule)
+    assert discover_models(discovery) == ["Lib.Examples.A", "Lib.Validation.B"]

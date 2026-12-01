@@ -35,8 +35,8 @@ class LibraryCase:
     modelicapath: str = ""
 
 
-# Packages whose classes are candidate cases, and the class kinds a case can be.
-_EXAMPLE_PACKAGES = ("Examples",)
+# Default packages whose classes are candidate cases, and the class kinds a case can be.
+_EXAMPLE_PACKAGES = ["Examples"]
 _CASE_CLASS_TYPES = ("model", "block")
 
 
@@ -47,13 +47,20 @@ class LibraryDiscovery:
     library: str
     root: Path
     manifest_path: Path
+    # Other library roots the models need on the MODELICAPATH, such as MSL.
+    dependencies: list[Path] = field(default_factory=list)
     # Replaces the example-package walk, for a library whose cases do not come
     # from a package tree at all. The tree is never parsed if set.
     discover: Optional[Callable[[], list]] = None
 
     # Configuration the discovery reads, recorded in the manifest so editing it
-    # invalidates the manifest like a submodule bump does.
+    # invalidates the manifest like a submodule bump does. The package walk reads
+    # "example_packages" (default _EXAMPLE_PACKAGES) and "packages", the top-level
+    # packages to walk (default all).
     rule: dict[str, Any] = field(default_factory=dict)
+
+    def modelicapath(self) -> list[str]:
+        return [str(path) for path in (self.root, *self.dependencies)]
 
 
 @dataclass
@@ -257,18 +264,23 @@ def entry_name(entry) -> str:
     return entry if isinstance(entry, str) else entry["name"]
 
 
-def walk_classes(root: ast.Class) -> Iterator[tuple[str, ast.Class]]:
+def walk_classes(
+    root: ast.Class, example_packages: list[str], packages: list[str]
+) -> Iterator[tuple[str, ast.Class]]:
     """Yield (qualified name, class) for every class under an example package.
 
-    Membership latches: once a package named in `_EXAMPLE_PACKAGES` is entered,
+    Membership latches: once a package named in `example_packages` is entered,
     everything below it is a candidate. Packages are traversed but never
-    yielded, since a package cannot be flattened.
+    yielded, since a package cannot be flattened. A non-empty `packages`
+    limits the walk to those top-level packages.
     """
 
     def walk(cls: ast.Class, path: list[str], in_example: bool) -> Iterator[tuple[str, ast.Class]]:
         for name, child in cls.classes.items():
+            if not path and packages and name not in packages:
+                continue
             child_path = path + [name]
-            child_in_example = in_example or name in _EXAMPLE_PACKAGES
+            child_in_example = in_example or name in example_packages
             if child_in_example and child.type != "package":
                 # Class prefixes like `partial` read as their defaults until the class parses.
                 _ = child.extends
@@ -286,7 +298,11 @@ def discover_models(discovery: LibraryDiscovery) -> list:
     tree = parser.modelicapath_to_tree([str(discovery.root)])
     return sorted(
         name
-        for name, cls in walk_classes(tree)
+        for name, cls in walk_classes(
+            tree,
+            discovery.rule.get("example_packages", _EXAMPLE_PACKAGES),
+            discovery.rule.get("packages", []),
+        )
         # A partial class cannot be instantiated, so it can never be simulated.
         if cls.type in _CASE_CLASS_TYPES and not cls.partial
     )
@@ -371,10 +387,10 @@ def manifest_staleness(discovery: LibraryDiscovery, suite_name: str) -> Optional
 # ---------------------------------------------------------------------------
 
 # Suite name (as passed to the command-line tools) -> module under test/ exposing a
-# module-level SUITE: LibrarySuite.
+# module-level SUITES: dict[str, LibrarySuite] keyed by suite name.
 _SUITE_MODULES = {
     "compliance": "compliance_test",
-    "msl": "msl_examples_test",
+    "msl": "library_examples_test",
     "rtc_tools": "rtc_tools_test",
 }
 
@@ -397,7 +413,7 @@ def load_suite(name: str) -> LibrarySuite:
     if module_name is None:
         raise SystemExit(f"unknown suite {name!r}; known: {suite_names()}")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    return importlib.import_module(module_name).SUITE
+    return importlib.import_module(module_name).SUITES[name]
 
 
 def _iter_selected(cases: list[LibraryCase], only: str):

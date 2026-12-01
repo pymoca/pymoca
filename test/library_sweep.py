@@ -156,7 +156,7 @@ def sweep(
 ) -> int:
     """Run every selected model of a suite and return the number of failures."""
     assert suite.discovery is not None
-    path = [str(suite.discovery.root)]
+    path = suite.discovery.modelicapath()
     model_names = manifest_models(suite.discovery)
     if filters:
         model_names = [n for n in model_names if any(f in n for f in filters)]

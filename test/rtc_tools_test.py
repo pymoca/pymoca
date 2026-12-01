@@ -237,7 +237,7 @@ CASES: list[LibraryCase] = [
     ),
 ]
 
-SUITE = LibrarySuite(expected_dir=EXPECTED_DIR, cases=CASES)
+SUITES = {"rtc_tools": LibrarySuite(expected_dir=EXPECTED_DIR, cases=CASES)}
 
 # Cheapest 2-case CI smoke set: touches no Deltares/MSL library code, plus the
 # canonical basic example.
