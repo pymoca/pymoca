@@ -34,6 +34,7 @@ from ._instantiation import (
 )
 from ._listener import TreeListener, TreeWalker
 from ._name_lookup import _find_name
+from ._stream import expand_stream_operators
 from .instance import (
     InstanceClass,
     InstanceElement,
@@ -195,6 +196,14 @@ def _flatten_instance(
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        if "stream" in symbol.prefixes and instance.type not in (
+            "connector",
+            "expandableconnector",
+        ):
+            raise ModelicaSemanticError(
+                f"Stream variable {flat_name} is not in a connector: stream prefix is only"
+                " allowed in a connector declaration (MLS 15.1)"
+            )
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
@@ -1065,6 +1074,7 @@ def _generate_connect_equations(flat_class: InstanceClass):
     For each ConnectClause, expand into variable-level equations:
     - Non-flow variables (no prefix, input, output): equality equations
     - Flow variables: Kirchhoff sum-to-zero equations
+    - Stream variables: inStream()/actualStream() expansion (MLS 15.2)
     - Constant/parameter: skipped
     Disconnected flow variables default to 0.
     """
@@ -1075,6 +1085,7 @@ def _generate_connect_equations(flat_class: InstanceClass):
             disconnected_flow_variables[name] = name
 
     flow_connections = ConnectionSets(flat_class.symbols)
+    stream_connections = ConnectionSets(flat_class.symbols)
     orig_equations = flat_class.equations[:]
     flat_class.equations = []
 
@@ -1117,7 +1128,9 @@ def _generate_connect_equations(flat_class: InstanceClass):
                 indices=equation.right.indices + type_indices,
             )
 
-            if len(prefixes) == 0 or prefixes[0] in ["input", "output"]:
+            if "stream" in prefixes:
+                stream_connections.connect(left, left_inner, right, right_inner)
+            elif len(prefixes) == 0 or prefixes[0] in ["input", "output"]:
                 flat_class.equations.append(ast.Equation(left=left, right=right))
             elif "flow" in prefixes:
                 flow_connections.connect(left, left_inner, right, right_inner)
@@ -1147,6 +1160,8 @@ def _generate_connect_equations(flat_class: InstanceClass):
         flat_class.equations.append(
             ast.Equation(left=ast.ComponentRef(name=name), right=ast.Primary(value=0))
         )
+
+    expand_stream_operators(flat_class, stream_connections.sets)
 
 
 def _get_parameter_value_from_chain(isym: InstanceSymbol) -> ast.Primary | None:
