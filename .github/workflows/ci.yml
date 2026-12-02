@@ -31,6 +31,8 @@ jobs:
           key: pre-commit-3|${{ env.pythonLocation }}|${{ hashFiles('.pre-commit-config.yaml') }}
       - run: pre-commit run --all-files --show-diff-on-failure --color=always
 
+  # Each job checks out only the submodules it uses: the library suites are large
+  # and only run locally.
   test:
     needs: pre-commit
     runs-on: ${{ matrix.os }}
@@ -41,8 +43,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - run: git submodule update --init --depth 1 src/pymoca/backends/xml/ModelicaXML test/libraries/MSL-3.2.3 test/libraries/MSL-4.0.x test/libraries/Modelica-Compliance
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
@@ -57,8 +58,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - run: git submodule update --init --depth 1 src/pymoca/backends/xml/ModelicaXML test/libraries/MSL-4.0.x
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
@@ -73,8 +73,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - run: git submodule update --init --depth 1 src/pymoca/backends/xml/ModelicaXML test/libraries/MSL-4.0.x test/libraries/rtc-tools test/libraries/rtc-tools-channel-flow
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
@@ -90,8 +89,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - run: git submodule update --init --depth 1 src/pymoca/backends/xml/ModelicaXML test/libraries/MSL-3.2.3 test/libraries/MSL-4.0.x test/libraries/Modelica-Compliance
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
@@ -111,8 +109,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - run: git submodule update --init --depth 1 src/pymoca/backends/xml/ModelicaXML
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
