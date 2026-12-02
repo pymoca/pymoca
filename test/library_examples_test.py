@@ -13,9 +13,12 @@ from pathlib import Path
 from library_suite import (
     LibraryDiscovery,
     LibrarySuite,
+    MEMORY_FAILURE,
+    failure_summary,
     library_sha,
     manifest_models,
     manifest_staleness,
+    read_failures,
 )
 
 from pymoca import ast, parser, tree
@@ -29,7 +32,6 @@ EXPECTED_DIR = Path(MY_DIR) / "expected"
 # Known-missing feature to error signature map to xfail
 KNOWN_MISSING_FEATURES = {
     "ExternalObject": "Extends name ExternalObject not found",
-    "stream connectors": "Unsupported connector variable prefixes ['stream']",
 }
 
 # Fast CI smoke subset (msl_smoke marker): one known-green model per Modelica
@@ -161,14 +163,27 @@ def test_manifest_current(suite_name: str):
     assert staleness is None, staleness
 
 
+# Known failures per suite, recorded by: python test/library_sweep.py <suite> --record-failures
+FAILURES = {name: read_failures(suite) for name, suite in SUITES.items()}
+
+
 @pytest.mark.library
 @pytest.mark.parametrize("suite_name, model_name", _example_params())
 def test_library_example(suite_name: str, model_name: str, library_tree):
+    """Flatten a model, xfailing only a recorded failure that still fails the same way."""
+    expected = FAILURES[suite_name].get(model_name)
+    if expected == MEMORY_FAILURE:
+        pytest.skip(f"exceeds sweep worker memory, run: python test/library_sweep.py {suite_name}")
     try:
         flat_instance = tree.flatten_class(library_tree, model_name)
     except Exception as exc:
+        if expected is not None and failure_summary(exc) == expected:
+            pytest.xfail(expected)
         for feature, signature in KNOWN_MISSING_FEATURES.items():
             if signature in str(exc):
                 pytest.xfail(f"{feature} not supported yet")
         raise
     assert flat_instance is not None
+    assert (
+        expected is None
+    ), f"{model_name} now passes, rerun: python test/library_sweep.py {suite_name} --record-failures"

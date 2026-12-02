@@ -22,7 +22,15 @@ try:
 except ImportError:
     resource = None  # type: ignore[assignment]
 
-from library_suite import LibrarySuite, load_suite, manifest_models, suite_names
+from library_suite import (
+    LibrarySuite,
+    MEMORY_FAILURE,
+    failure_summary,
+    load_suite,
+    manifest_models,
+    suite_names,
+    write_failures,
+)
 
 from pymoca import parser
 from pymoca import tree
@@ -81,7 +89,7 @@ def _peak_rss_mb() -> float:
 
 
 def _process_one(model_name: str) -> tuple:
-    """Process one model; return (status, message, elapsed_s, peak_rss_mb).
+    """Process one model; return (status, message, elapsed_s, peak_rss_mb, summary).
 
     peak_rss_mb is the whole process's peak RSS. With --forked each worker
     handles one model, so the peak reflects the
@@ -105,7 +113,7 @@ def _process_one(model_name: str) -> tuple:
         peak_rss = _peak_rss_mb()
         # Report the fully qualified model path (model_name) rather than the
         # flattened instance's short name (e.g. "PID_Controller").
-        return ("success", f"Success {verb} {model_name}", elapsed, peak_rss)
+        return ("success", f"Success {verb} {model_name}", elapsed, peak_rss, None)
     except parser.ModelicaSyntaxError as exc:
         elapsed = time.perf_counter() - t0
         peak_rss = _peak_rss_mb()
@@ -118,6 +126,7 @@ def _process_one(model_name: str) -> tuple:
             f"Error parsing (syntax error) {model_name}:\n{buf.getvalue()}",
             elapsed,
             peak_rss,
+            failure_summary(exc),
         )
     except NotImplementedError as exc:
         elapsed = time.perf_counter() - t0
@@ -127,16 +136,29 @@ def _process_one(model_name: str) -> tuple:
             f"Error parsing (parser error) {model_name}: {exc}",
             elapsed,
             peak_rss,
+            failure_summary(exc),
         )
     except tree.ModelicaError as exc:
         elapsed = time.perf_counter() - t0
         peak_rss = _peak_rss_mb()
-        return ("error", f"Error {verb} {model_name}: {exc}", elapsed, peak_rss)
-    except Exception:
+        return (
+            "error",
+            f"Error {verb} {model_name}: {exc}",
+            elapsed,
+            peak_rss,
+            failure_summary(exc),
+        )
+    except Exception as exc:
         elapsed = time.perf_counter() - t0
         peak_rss = _peak_rss_mb()
         tb = traceback.format_exc()
-        return ("error", f"Error {verb} {model_name}:\n{tb}", elapsed, peak_rss)
+        return (
+            "error",
+            f"Error {verb} {model_name}:\n{tb}",
+            elapsed,
+            peak_rss,
+            failure_summary(exc),
+        )
 
 
 def _default_jobs() -> int:
@@ -181,7 +203,7 @@ def _worker_loop(conn, initargs: list) -> None:
 
 
 def _supervised_results(model_names: list, jobs: int, initargs: list, recycle: bool, max_mb: int):
-    """Yield (status, message, elapsed_s, peak_rss_mb, model_name) for each model.
+    """Yield (status, message, elapsed_s, peak_rss_mb, summary, model_name) for each model.
 
     Each worker process runs one model at a time. The parent kills a worker whose
     memory passes `max_mb` (0 = no limit) and reports status "memory" for its model,
@@ -225,7 +247,7 @@ def _supervised_results(model_names: list, jobs: int, initargs: list, recycle: b
                     stop(conn, process, kill=True)
                     elapsed = time.perf_counter() - t0
                     message = f"Error {verb} {model_name}: MemoryError: exceeded {max_mb} MB"
-                    yield ("memory", message, elapsed, footprint, model_name)
+                    yield ("memory", message, elapsed, footprint, MEMORY_FAILURE, model_name)
                     start()
             ready: list[Any] = wait([*starting, *busy], timeout=0.5)
             for conn in ready:
@@ -243,7 +265,7 @@ def _supervised_results(model_names: list, jobs: int, initargs: list, recycle: b
                 except EOFError:
                     elapsed = time.perf_counter() - t0
                     message = f"Error {verb} {model_name}: worker exited ({process.exitcode})"
-                    yield ("error", message, elapsed, 0.0, model_name)
+                    yield ("error", message, elapsed, 0.0, "worker exited", model_name)
                 if recycle or not process.is_alive():
                     stop(conn, process)
                     start()
@@ -265,12 +287,17 @@ def sweep(
     translator: str | None = None,
     options: dict | None = None,
     max_mb: int = 0,
+    record: bool = False,
 ) -> int:
     """Run every selected model of a suite and return the number of failures.
 
     A model that exceeds `max_mb` in a worker is retried in fresh workers with
     more memory each: two workers sharing half the machine's memory, then one
     worker with all of that half.
+
+    With `record`, write the suite's failures baseline from each model's final
+    outcome, so only a model that exceeds memory at the last retry stage is
+    recorded as a memory failure.
     """
     assert suite.discovery is not None
     initargs = [suite.discovery.modelicapath(), reuse_tree, translator, options]
@@ -287,16 +314,19 @@ def sweep(
     num_success = 0
     num_error = 0
     retry: list[str] = []
+    failures: dict[str, str] = {}
     done = 0
     wall_t0 = time.perf_counter()
 
     def report(results, retry_mb: int):
         nonlocal num_success, num_error, done
-        for status, message, elapsed, peak_rss, model_name in results:
+        for status, message, elapsed, peak_rss, summary, model_name in results:
             if status == "memory" and retry_mb:
                 retry.append(model_name)
                 print(f"Retrying with {retry_mb} MB: {message}", flush=True)
                 continue
+            if status != "success":
+                failures[model_name] = summary
             done += 1
             print(f"{message}  [{elapsed:.2f}s {peak_rss:.0f}MB]", flush=True)
             print(f"[{done}/{len(model_names)}]", end="\r", file=sys.stderr, flush=True)
@@ -315,6 +345,8 @@ def sweep(
         retry.clear()
         report(_supervised_results(models, stage_jobs, initargs, True, stage_mb), retry_mb)
 
+    if record:
+        print(f"Recorded {len(failures)} failures in {write_failures(suite, failures)}")
     wall_elapsed = time.perf_counter() - wall_t0
     total = num_success + num_error
     pct = num_success / total * 100 if total else 0.0
@@ -369,6 +401,12 @@ def main(argv=None) -> int:
         "0 = no limit)",
     )
     ap.add_argument(
+        "--record-failures",
+        action="store_true",
+        help="write the failures baseline test_library_example checks against "
+        "(flattens every model, so incompatible with -f, -o and -t)",
+    )
+    ap.add_argument(
         "-t",
         "--translator",
         dest="translator",
@@ -394,6 +432,8 @@ def main(argv=None) -> int:
         return 2
     if args.define and not args.translator:
         ap.error("-D/--define requires -t/--translator")
+    if args.record_failures and (args.filters or args.omits or args.translator):
+        ap.error("--record-failures cannot be combined with -f, -o or -t")
 
     num_error = sweep(
         load_suite(args.suite),
@@ -404,6 +444,7 @@ def main(argv=None) -> int:
         translator=args.translator,
         options=cli_options,
         max_mb=_total_memory_mb() // 2 // args.jobs if args.max_mb is None else args.max_mb,
+        record=args.record_failures,
     )
     return 1 if num_error else 0
 

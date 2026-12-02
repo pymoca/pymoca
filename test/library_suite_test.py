@@ -9,8 +9,11 @@ from library_suite import (
     assert_objective_close,
     compare_csv,
     discover_models,
+    failure_summary,
     suite_names,
 )
+
+from pymoca import tree
 
 import pytest
 
@@ -85,3 +88,9 @@ def test_discovery_rule_selects_example_packages(tmp_path):
     rule = {"example_packages": ["Examples", "Validation"], "packages": ["Lib"]}
     discovery = LibraryDiscovery("Lib", tmp_path, tmp_path / "manifest.json", rule=rule)
     assert discover_models(discovery) == ["Lib.Examples.A", "Lib.Validation.B"]
+
+
+def test_failure_summary_is_one_line():
+    assert failure_summary(tree.ModelicaError("first\nsecond")) == "first"
+    assert failure_summary(KeyError("x")) == "KeyError: 'x'"
+    assert failure_summary(AssertionError()) == "AssertionError"

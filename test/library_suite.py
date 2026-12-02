@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from pymoca import ast, parser
+from pymoca import ast, parser, tree
 
 import pytest
 
@@ -380,6 +380,32 @@ def manifest_staleness(discovery: LibraryDiscovery, suite_name: str) -> Optional
     if actual != recorded:
         return f"{discovery.library} moved {recorded[:7]} -> {actual[:7]}; {rerun}"
     return None
+
+
+def failure_summary(exc: BaseException) -> str:
+    """One stable line describing why a model failed, as a failures baseline records it."""
+    lines = str(exc).strip().splitlines()
+    text = lines[0] if lines else ""
+    if not isinstance(exc, (tree.ModelicaError, NotImplementedError)):
+        text = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    return text[:200]
+
+
+# Summary recorded for a model that exceeded the sweep's worker memory limit.
+MEMORY_FAILURE = "MemoryError"
+
+
+def read_failures(suite: LibrarySuite) -> dict[str, str]:
+    """Model name to failure summary of the models a suite is known to fail."""
+    path = suite.expected_dir / "failures.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def write_failures(suite: LibrarySuite, failures: dict[str, str]) -> Path:
+    path = suite.expected_dir / "failures.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(failures, indent=2, sort_keys=True) + "\n")
+    return path
 
 
 # ---------------------------------------------------------------------------
