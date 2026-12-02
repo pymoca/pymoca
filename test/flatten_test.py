@@ -2332,6 +2332,65 @@ def test_stream_actual_stream():
     assert eqs["h"] == "if (p2.a.m_flow > 0) then p1.b.h_outflow else p2.a.h_outflow"
 
 
+def test_stream_record_variable():
+    """A stream record's elements are stream variables mixed by the connector's flow (MLS 4.4.2.2)."""
+    txt = """
+    record R
+        Real x;
+        Real y;
+    end R;
+    connector RPort
+        flow Real m_flow;
+        stream R r;
+    end RPort;
+    model P
+        RPort c;
+    end P;
+    model M
+        P p1, p2, p3;
+        Real x, y;
+    equation
+        connect(p1.c, p2.c);
+        connect(p1.c, p3.c);
+        x = inStream(p1.c.r.x);
+        y = actualStream(p3.c.r.y);
+    end M;"""
+    flat = _flatten_inline(txt, "M")
+    assert "stream" in flat.symbols["p1.c.r.x"].prefixes
+    eqs = _stream_equations(txt)
+    w1, w2 = _pmax("-(p1.c.m_flow)"), _pmax("-(p2.c.m_flow)")
+    w3 = _pmax("-(p3.c.m_flow)")
+    assert eqs["x"] == f"((({w2} * p2.c.r.x) + ({w3} * p3.c.r.x)) / ({w2} + {w3}))"
+    mix_y = f"((({w1} * p1.c.r.y) + ({w2} * p2.c.r.y)) / ({w1} + {w2}))"
+    assert eqs["y"] == f"if (p3.c.m_flow > 0) then {mix_y} else p3.c.r.y"
+
+
+@pytest.mark.parametrize("record_kind", ["record", "operator record"])
+def test_flow_record_variable(record_kind):
+    """A flow record's elements are flow variables summed to zero (MLS 4.4.2.2)."""
+    flat = _flatten_inline(
+        f"""
+    {record_kind} R
+        Real x;
+        Real y;
+    end R;
+    connector C
+        Real e;
+        flow R f;
+    end C;
+    model M
+        C a, b;
+    equation
+        connect(a, b);
+    end M;""",
+        "M",
+    )
+    assert "flow" in flat.symbols["a.f.y"].prefixes
+    assert "(a.f.y + b.f.y) = 0" in [
+        f"{_expr_str(eq.left)} = {_expr_str(eq.right)}" for eq in flat.equations
+    ]
+
+
 def test_stream_unconnected():
     """inStream of an unconnected inside connector is its own stream (MLS 15.2)."""
     eqs = _stream_equations(

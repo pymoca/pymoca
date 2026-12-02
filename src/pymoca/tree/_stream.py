@@ -93,28 +93,19 @@ class _StreamExpander:
         self.unexpanded: set[str] = set()
         self.unknown_outside: set[str] = set()
         self._flows: dict[str, list[str]] = {}
+        stream_parents, other_parents = set(), set()
         for name, sym in symbols.items():
             if "flow" in sym.prefixes:
                 self._flows.setdefault(ast.rpartition_name(name)[0], []).append(name)
             elif "stream" in sym.prefixes and sym.type.name != "Real":
                 raise ModelicaSemanticError(f"Stream variable {name} must be a subtype of Real")
-        for connector in sorted(
-            {
-                ast.rpartition_name(name)[0]
-                for name, sym in symbols.items()
-                if "stream" in sym.prefixes
-            }
-        ):
-            if not connector:
-                name = next(
-                    n
-                    for n, s in symbols.items()
-                    if "stream" in s.prefixes and not ast.rpartition_name(n)[0]
-                )
-                raise ModelicaSemanticError(
-                    f"Stream variable {name} is not in a connector: stream prefix is only"
-                    " allowed in a connector declaration (MLS 15.1)"
-                )
+            parts = ast.split_name(name)
+            parents = stream_parents if "stream" in sym.prefixes else other_parents
+            parents.update(".".join(parts[:k]) for k in range(1, len(parts)))
+        # Components holding only stream variables: records of structured stream variables
+        self._stream_records = stream_parents - other_parents
+        connectors = {self._connector(n) for n, sym in symbols.items() if "stream" in sym.prefixes}
+        for connector in sorted(connectors):
             found = len(self._flows.get(connector, []))
             if found != 1:
                 raise ModelicaSemanticError(
@@ -149,10 +140,20 @@ class _StreamExpander:
             for subs, sizes in zip(key[1], part_sizes(self._symbols, key[0]))
         )
 
+    def _connector(self, name: str) -> str:
+        """Connector of a stream variable, also for an element of a structured one."""
+        connector = ast.rpartition_name(name)[0]
+        while connector not in self._flows and connector in self._stream_records:
+            connector = ast.rpartition_name(connector)[0]
+        return connector
+
     def _flow(self, stream_ref: ast.ComponentRef) -> ast.ComponentRef:
         """Ref to the flow variable in the connector of a stream variable (MLS 15.1)."""
-        flow = _with_last_index(stream_ref, [None])
-        (flow.name,) = self._flows[ast.rpartition_name(stream_ref.name)[0]]
+        connector = self._connector(stream_ref.name)
+        flow = copy.deepcopy(stream_ref)
+        depth = len(ast.split_name(stream_ref.name)) - len(ast.split_name(connector))
+        flow.indices = flow.indices[: max(len(flow.indices) - depth, 0)] + [[None]]
+        (flow.name,) = self._flows[connector]
         return flow
 
     def _incomplete(self, name: str) -> bool:
