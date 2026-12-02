@@ -12,10 +12,12 @@ pytest test -n auto               # fast tests (parallel); slow library suites d
 pytest test/parse_test.py -k X -n auto # single file (parallel)
 pytest test/parse_test.py -k X    # single test (serial, for debugging)
 pytest -m msl test -n auto        # MSL examples pipeline suite (slow)
+pytest -m ibpsa test -n auto      # also openipsl, thermofluidstream, thermopower (slow)
 pytest -m rtc_tools test -n auto  # RTC-Tools example suite (slow)
 pytest -m "" test -n auto         # everything, fast plus every library suite (slowest)
 python test/library_suite.py --regenerate <suite>  # after bumping a library submodule
-python test/library_sweep.py msl  # library sweep CLI (pass -h for options)
+python test/library_sweep.py msl  # library sweep CLI with a worker memory limit (pass -h for options)
+python test/library_sweep.py <suite> --record-failures  # after a change alters a suite's failures
 tox -e py                         # via tox
 tox -e coverage                   # with coverage
 ```
