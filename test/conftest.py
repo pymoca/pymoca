@@ -28,6 +28,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "msl_smoke: fast MSL example subset run in CI as a smoke check"
     )
+    config.addinivalue_line("markers", "openipsl: OpenIPSL examples pipeline test")
     config.addinivalue_line("markers", "rtc_tools: RTC-Tools example suite regression test")
     config.addinivalue_line(
         "markers", "rtc_tools_smoke: fast RTC-Tools example subset run in CI as a smoke check"

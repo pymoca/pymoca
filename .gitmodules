@@ -31,3 +31,6 @@
 [submodule "test/libraries/ThermoPower"]
 	path = test/libraries/ThermoPower
 	url = https://github.com/casella/ThermoPower.git
+[submodule "test/libraries/OpenIPSL"]
+	path = test/libraries/OpenIPSL
+	url = https://github.com/OpenIPSL/OpenIPSL.git

@@ -87,6 +87,13 @@ SUITES = {
         example_packages=["Examples", "Validation"],
         packages=["IBPSA"],
     ),
+    "openipsl": _suite(
+        "openipsl",
+        "OpenIPSL",
+        "MSL-4.0.x",
+        example_packages=["Examples", "Tests"],
+        packages=["OpenIPSL"],
+    ),
     "thermofluidstream": _suite(
         "thermofluidstream",
         "ThermofluidStream",
