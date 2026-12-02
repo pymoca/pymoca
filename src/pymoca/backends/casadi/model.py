@@ -1107,7 +1107,7 @@ class Model:
 
                     # If any of the aliases has a nonstandard type, apply it to
                     # the canonical state as well
-                    if alias_state.python_type != float:
+                    if alias_state.python_type is not float:
                         python_type = alias_state.python_type
 
                     # If any of the aliases has a nondefault start value, apply it to

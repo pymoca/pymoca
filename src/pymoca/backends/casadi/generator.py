@@ -236,7 +236,7 @@ class Generator(TreeListener):
                 mx_symbol = self.get_derivative(mx_symbol)
                 mx_symbol._modelica_shape = modelica_shape
             python_type = self.get_python_type(ast_symbol)
-            if python_type == str:
+            if python_type is str:
                 variable = StringVariable(mx_symbol.name())
 
                 for a in ["value", "start", "fixed"]:

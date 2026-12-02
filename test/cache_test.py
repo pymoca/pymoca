@@ -402,6 +402,4 @@ def test_corrupt_cache_file_undeletable(caplog, monkeypatch):
 
 
 if __name__ == "__main__":
-    import pytest as _pytest
-
-    _pytest.main([__file__])
+    pytest.main([__file__])
