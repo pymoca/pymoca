@@ -6,11 +6,11 @@ Test against Modelica name lookup rules
 import os
 import pickle
 
+import pytest  # type: ignore[import-untyped]
+
 import pymoca.ast
 import pymoca.parser
 from pymoca.tree import NameLookupError, find_name, flatten, flatten_instance, instantiate
-
-import pytest  # type: ignore[import-untyped]
 
 MY_DIR = os.path.dirname(os.path.realpath(__file__))
 COMPLIANCE_DIR = os.path.join(MY_DIR, "libraries", "Modelica-Compliance", "ModelicaCompliance")
@@ -913,9 +913,9 @@ def test_unqualified_import_does_not_mutate_parsed_ast():
     found = lookup_composite_using_simple_only("Client.B.A", ast_tree)
     assert found is not None
     assert found.full_name == "Lib.P.Q.A"
-    assert (
-        pickle.dumps(ast_tree) == pickled_before
-    ), "star-import lookup mutated the shared parsed AST"
+    assert pickle.dumps(ast_tree) == pickled_before, (
+        "star-import lookup mutated the shared parsed AST"
+    )
 
 
 @pytest.mark.skip("Unqualified import name lookup conflicts not implemented")

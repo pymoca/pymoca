@@ -19,6 +19,7 @@ from typing import TypeVar, cast, overload
 
 import numpy as np
 
+from .. import ast
 from . import (
     FlatteningError,
     InstantiationError,
@@ -43,7 +44,6 @@ from .instance import (
     InstantiationState,
     element_instance_name_tuple,
 )
-from .. import ast
 
 # An equation or statement operand, preserved across a flattening rewrite.
 _OperandT = TypeVar("_OperandT")
@@ -187,7 +187,6 @@ def _flatten_instance(
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
-
         assert isinstance(name, str)
         # Steps A-D
         if name in InstanceTree.BUILTIN_TYPES and prefix:

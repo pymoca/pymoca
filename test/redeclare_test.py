@@ -5,6 +5,7 @@ Tests for redeclaration semantics.
 
 import os
 
+import pytest
 from conftest_parse import (
     MODEL_DIR,
     check_redeclare_expects,
@@ -14,10 +15,7 @@ from conftest_parse import (
     redeclare_expect,
 )
 
-from pymoca import parser
-from pymoca import tree
-
-import pytest
+from pymoca import parser, tree
 
 
 def test_flattening_redeclare_class_extends():

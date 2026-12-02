@@ -10,11 +10,11 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+import pytest
+
 import pymoca
 from pymoca import parser
 from pymoca.parser import DEFAULT_MODEL_CACHE_DB
-
-import pytest
 
 
 class WorkDirState(enum.Enum):
@@ -402,6 +402,4 @@ def test_corrupt_cache_file_undeletable(caplog, monkeypatch):
 
 
 if __name__ == "__main__":
-    import pytest as _pytest
-
-    _pytest.main([__file__])
+    pytest.main([__file__])

@@ -117,28 +117,28 @@ class LookupOptions:
     _searched_extends: set | None = field(default=None, compare=False, hash=False, repr=False)
 
 
-from .instance import (  # noqa: E402,F401,I100
-    InstanceClass,
-    InstanceElement,
-    InstanceSymbol,
-    InstanceTree,
-    InstantiationState,
-)
-from ._listener import (  # noqa: E402,F401,I100,I202
-    TreeListener,
-    TreeWalker,
-)
-from ._flattening import (  # noqa: E402,F401,I100
+from ._flattening import (  # noqa: E402,F401
     flatten_class,
     flatten_instance,
     flatten_to_tree,
     range_values,
 )
-from ._instantiation import (  # noqa: E402,F401,I100
+from ._instantiation import (  # noqa: E402,F401
     instantiate,
 )
-from ._name_lookup import (  # noqa: E402,F401,I100
+from ._listener import (  # noqa: E402,F401
+    TreeListener,
+    TreeWalker,
+)
+from ._name_lookup import (  # noqa: E402,F401
     find_name,
+)
+from .instance import (  # noqa: E402,F401
+    InstanceClass,
+    InstanceElement,
+    InstanceSymbol,
+    InstanceTree,
+    InstantiationState,
 )
 
 

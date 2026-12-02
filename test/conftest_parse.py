@@ -8,12 +8,10 @@ import sys
 import time
 from collections import namedtuple
 
-from pymoca import ast
-from pymoca import parser
-from pymoca import tree
-from pymoca.tree._name_lookup import _find_name
-
 import pytest
+
+from pymoca import ast, parser, tree
+from pymoca.tree._name_lookup import _find_name
 
 MY_DIR = os.path.dirname(os.path.realpath(__file__))
 MODEL_DIR = os.path.join(MY_DIR, "models")

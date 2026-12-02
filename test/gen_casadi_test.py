@@ -13,8 +13,8 @@ import sys
 import tempfile
 
 import casadi as ca
-
 import numpy as np
+import pytest
 
 import pymoca.backends.casadi.generator as gen_casadi
 from pymoca import ast, parser, tree
@@ -29,8 +29,6 @@ from pymoca.backends.casadi.model import (
     Variable,
 )
 from pymoca.tree import ModelicaSemanticError
-
-import pytest
 
 MODEL_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "models")
 
@@ -136,9 +134,9 @@ def assert_model_equivalent_numeric(A, B, tol=1e-9):
                 for k in range(b.size2())
                 if b[j, k].is_regular()
             )
-            assert len(a_vals) == len(
-                b_vals
-            ), f"Different number of regular values in output {i} of {f_name}"
+            assert len(a_vals) == len(b_vals), (
+                f"Different number of regular values in output {i} of {f_name}"
+            )
             for idx, (va, vb) in enumerate(zip(a_vals, b_vals)):
                 test = abs(va - vb) <= tol
                 if not test:
@@ -2441,7 +2439,7 @@ def test_wrong_unspecified_dimensions():
     try:
         casadi_model = gen_casadi.generate(ast_tree, "B")  # noqa: F841
     except Exception as e:
-        assert e.args[0] == "Dimension 2 of definition and " "value for symbol a.y differs: 4 != 3"
+        assert e.args[0] == "Dimension 2 of definition and value for symbol a.y differs: 4 != 3"
         return
 
     assert not True, "No exception raised on wrong dimensionality."
@@ -2901,8 +2899,7 @@ def test_index_at_wrong_symbol_error():
     with pytest.raises(
         Exception,
         match=re.escape(
-            "Symbol a in nested symbol a.x was given an index of 1 "
-            "but this symbol is not an array."
+            "Symbol a in nested symbol a.x was given an index of 1 but this symbol is not an array."
         ),
     ):
         casadi_model = gen_casadi.generate(ast_tree, "Test")  # noqa: F841

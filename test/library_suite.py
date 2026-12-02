@@ -19,9 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from pymoca import ast, parser
-
 import pytest
+
+from pymoca import ast, parser
 
 
 @dataclass
@@ -233,9 +233,9 @@ def assert_objective_close(
     """
     _, acols = read_timeseries_csv(actual_csv)
     _, rcols = read_timeseries_csv(reference_csv)
-    assert all(
-        isinstance(v, float) for v in acols[column] + rcols[column]
-    ), f"objective column {column!r} has a non-numeric cell"
+    assert all(isinstance(v, float) for v in acols[column] + rcols[column]), (
+        f"objective column {column!r} has a non-numeric cell"
+    )
     actual_sum = math.fsum(acols[column])
     reference_sum = math.fsum(rcols[column])
     diff = abs(actual_sum - reference_sum)

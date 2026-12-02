@@ -19,7 +19,8 @@ from collections import OrderedDict, deque
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, cast as _cast
+from typing import Any
+from typing import cast as _cast
 
 import antlr4
 import antlr4.Parser
@@ -31,7 +32,7 @@ import pymoca
 from . import ast
 
 # noinspection PyUnresolvedReferences,PyUnresolvedReferences
-from .generated.ModelicaLexer import ModelicaLexer  # noqa: I202
+from .generated.ModelicaLexer import ModelicaLexer
 from .generated.ModelicaListener import ModelicaListener
 from .generated.ModelicaParser import ModelicaParser
 
@@ -982,7 +983,9 @@ class ASTListener(ModelicaListener):
 
     def exitType_specifier_element(self, ctx: ModelicaParser.Type_specifier_elementContext):
         self.ast[ctx] = ast.ComponentRef(
-            name=ctx.IDENT().getText(), indices=[[None]], child=[]  # type: ignore[union-attr]
+            name=ctx.IDENT().getText(),  # type: ignore[union-attr]
+            indices=[[None]],
+            child=[],
         )
 
     def exitType_specifier(self, ctx: ModelicaParser.Type_specifierContext):
@@ -1005,7 +1008,9 @@ class ASTListener(ModelicaListener):
         else:
             indices = [[None]]
         self.ast[ctx] = ast.ComponentRef(
-            name=ctx.IDENT().getText(), indices=indices, child=[]  # type: ignore[union-attr]
+            name=ctx.IDENT().getText(),  # type: ignore[union-attr]
+            indices=indices,
+            child=[],
         )
 
     def exitComponent_reference(self, ctx: ModelicaParser.Component_referenceContext):

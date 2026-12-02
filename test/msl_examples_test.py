@@ -10,6 +10,7 @@ import gc
 import os
 from pathlib import Path
 
+import pytest  # type: ignore[import-untyped]
 from library_suite import (
     LibraryCase,
     LibraryDiscovery,
@@ -21,8 +22,6 @@ from library_suite import (
 )
 
 from pymoca import parser, tree
-
-import pytest  # type: ignore[import-untyped]
 
 MY_DIR = os.path.dirname(os.path.realpath(__file__))
 MSL4_BASE_DIR = os.path.join(MY_DIR, "libraries", "MSL-4.0.x")

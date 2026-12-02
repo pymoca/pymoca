@@ -22,8 +22,7 @@ except ImportError:
 
 from library_suite import LibrarySuite, load_suite, manifest_models, suite_names
 
-from pymoca import parser
-from pymoca import tree
+from pymoca import parser, tree
 
 # ---------------------------------------------------------------------------
 # Worker state (set once by _worker_init, reused for all tasks)
