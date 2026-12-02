@@ -418,6 +418,7 @@ _SUITE_MODULES = {
     "compliance": "compliance_test",
     "ibpsa": "library_examples_test",
     "msl": "library_examples_test",
+    "thermofluidstream": "library_examples_test",
     "rtc_tools": "rtc_tools_test",
 }
 

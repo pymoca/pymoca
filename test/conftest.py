@@ -32,6 +32,9 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "rtc_tools_smoke: fast RTC-Tools example subset run in CI as a smoke check"
     )
+    config.addinivalue_line(
+        "markers", "thermofluidstream: ThermofluidStream examples pipeline test"
+    )
     # pytest-forked provides this marker; register it too so it isn't an unknown
     # mark (warning, or error under --strict-markers) when forked isn't installed.
     config.addinivalue_line("markers", "forked: run each test in a forked subprocess")

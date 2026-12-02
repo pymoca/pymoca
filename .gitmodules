@@ -25,3 +25,6 @@
 [submodule "test/libraries/IBPSA"]
 	path = test/libraries/IBPSA
 	url = https://github.com/ibpsa/modelica-ibpsa.git
+[submodule "test/libraries/ThermofluidStream"]
+	path = test/libraries/ThermofluidStream
+	url = https://github.com/DLR-SR/ThermofluidStream.git
