@@ -35,6 +35,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "thermofluidstream: ThermofluidStream examples pipeline test"
     )
+    config.addinivalue_line("markers", "thermopower: ThermoPower examples pipeline test")
     # pytest-forked provides this marker; register it too so it isn't an unknown
     # mark (warning, or error under --strict-markers) when forked isn't installed.
     config.addinivalue_line("markers", "forked: run each test in a forked subprocess")

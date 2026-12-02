@@ -28,3 +28,6 @@
 [submodule "test/libraries/ThermofluidStream"]
 	path = test/libraries/ThermofluidStream
 	url = https://github.com/DLR-SR/ThermofluidStream.git
+[submodule "test/libraries/ThermoPower"]
+	path = test/libraries/ThermoPower
+	url = https://github.com/casella/ThermoPower.git

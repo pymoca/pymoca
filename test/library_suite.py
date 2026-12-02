@@ -419,6 +419,7 @@ _SUITE_MODULES = {
     "ibpsa": "library_examples_test",
     "msl": "library_examples_test",
     "thermofluidstream": "library_examples_test",
+    "thermopower": "library_examples_test",
     "rtc_tools": "rtc_tools_test",
 }
 

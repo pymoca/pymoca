@@ -94,6 +94,13 @@ SUITES = {
         example_packages=["Examples", "Tests"],
         packages=["ThermofluidStream"],
     ),
+    "thermopower": _suite(
+        "thermopower",
+        "ThermoPower",
+        "MSL-3.2.3",
+        example_packages=["Examples", "Test"],
+        packages=["ThermoPower"],
+    ),
 }
 
 
