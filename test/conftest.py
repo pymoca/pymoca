@@ -23,6 +23,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "compliance: ModelicaCompliance test")
     config.addinivalue_line("markers", "flattening: Flattening level compliance test")
     config.addinivalue_line("markers", "library: slow library suite, deselected by default")
+    config.addinivalue_line("markers", "ibpsa: IBPSA examples pipeline test")
     config.addinivalue_line("markers", "msl: MSL examples pipeline test")
     config.addinivalue_line(
         "markers", "msl_smoke: fast MSL example subset run in CI as a smoke check"

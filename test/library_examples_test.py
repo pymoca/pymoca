@@ -80,6 +80,13 @@ def _suite(name: str, checkout: str, *dependencies: str, **rule) -> LibrarySuite
 #   python test/library_suite.py --regenerate <suite>
 SUITES = {
     "msl": _suite("msl", "MSL-4.0.x"),
+    "ibpsa": _suite(
+        "ibpsa",
+        "IBPSA",
+        "MSL-4.1.x",
+        example_packages=["Examples", "Validation"],
+        packages=["IBPSA"],
+    ),
 }
 
 

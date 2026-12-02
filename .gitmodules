@@ -18,3 +18,10 @@
 [submodule "test/libraries/rtc-tools-channel-flow"]
 	path = test/libraries/rtc-tools-channel-flow
 	url = https://github.com/Deltares/rtc-tools-channel-flow.git
+[submodule "test/libraries/MSL-4.1.x"]
+	path = test/libraries/MSL-4.1.x
+	url = https://github.com/modelica/ModelicaStandardLibrary.git
+	branch = maint/4.1.x
+[submodule "test/libraries/IBPSA"]
+	path = test/libraries/IBPSA
+	url = https://github.com/ibpsa/modelica-ibpsa.git
