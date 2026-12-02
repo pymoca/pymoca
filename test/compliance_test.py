@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import pytest
 from library_suite import (
     LibraryCase,
     LibraryDiscovery,
@@ -26,8 +27,6 @@ from pymoca.tree import (
     flatten_instance,
     instantiate,
 )
-
-import pytest
 
 # ---------------------------------------------------------------------------
 # Discovery infrastructure
@@ -354,8 +353,7 @@ _VALUE_CHECK_WIP = {
         "flat symbol is 'a.y' (assertion-scope mismatch)"
     ),
     "ModelicaCompliance.Scoping.NameLookup.Simple.ImplicitShadowingFor": (
-        "Value check: for-equation expansion not implemented "
-        "(y set by 'for x in {3} loop y = x;')"
+        "Value check: for-equation expansion not implemented (y set by 'for x in {3} loop y = x;')"
     ),
     "ModelicaCompliance.Scoping.NameLookup.Simple.ImplicitShadowingReduction": (
         "Value check: reduction expression 'sum(x for x in 1:5)' not evaluated"
@@ -567,13 +565,13 @@ def test_flatten(case: ComplianceCase):
             value, reason = _resolve_symbol_value(flat, assertion.variable)
             assert value is not None, f"{assertion.variable}: unresolved ({reason})"
             if assertion.approx:
-                assert (
-                    abs(value - assertion.expected) < 1e-10
-                ), f"{assertion.variable}: expected ~{assertion.expected}, got {value}"
+                assert abs(value - assertion.expected) < 1e-10, (
+                    f"{assertion.variable}: expected ~{assertion.expected}, got {value}"
+                )
             else:
-                assert (
-                    value == assertion.expected
-                ), f"{assertion.variable}: expected {assertion.expected}, got {value}"
+                assert value == assertion.expected, (
+                    f"{assertion.variable}: expected {assertion.expected}, got {value}"
+                )
     else:
         # NotImplementedError is deliberately not accepted: it means the
         # construct was not attempted, not that pymoca correctly rejected it.

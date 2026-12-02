@@ -3,14 +3,13 @@
 import json
 import math
 
+import pytest
 from library_suite import (
     assert_fingerprint_matches,
     assert_objective_close,
     compare_csv,
     suite_names,
 )
-
-import pytest
 
 
 def _write_csv(path, rows):

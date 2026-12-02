@@ -19,7 +19,8 @@ from collections import OrderedDict, deque
 from collections.abc import Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, cast as _cast
+from typing import Any
+from typing import cast as _cast
 
 import antlr4
 import antlr4.Parser

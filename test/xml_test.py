@@ -7,14 +7,14 @@ import os
 import sys
 import time
 
+import pytest
+
 # get matplotlib from analysis, since logic for plotting
 # without display already handled there
 import pymoca.parser as mo_parser
 from pymoca.backends.xml import analysis, generator, sim_scipy
 from pymoca.backends.xml import parser as xml_parser
 from pymoca.backends.xml.analysis import plt
-
-import pytest
 
 TEST_DIR = os.path.dirname(os.path.realpath(__file__))
 MODEL_DIR = os.path.join(TEST_DIR, "models")

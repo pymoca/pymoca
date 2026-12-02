@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import pytest
 from library_suite import (
     LibraryCase,
     LibrarySuite,
@@ -33,8 +34,6 @@ from library_suite import (
     compile_case,
     flatten_fingerprint,
 )
-
-import pytest
 
 MY_DIR = os.path.dirname(os.path.realpath(__file__))
 RTC_TOOLS_DIR = os.path.join(MY_DIR, "libraries", "rtc-tools")

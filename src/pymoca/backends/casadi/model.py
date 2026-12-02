@@ -5,7 +5,6 @@ import sys
 from collections import OrderedDict, namedtuple
 
 import casadi as ca
-
 import numpy as np
 
 from ._options import _merge_default_options
@@ -1053,9 +1052,9 @@ class Model:
                     # symbols for the evaluation, we can figure out what the
                     # real dependencies are.
                     s_mx = ca.symvar(eq)
-                    assert all(
-                        x.shape == (1, 1) for x in s_mx
-                    ), "Vector/Matrix SX symbols cannot be mapped"
+                    assert all(x.shape == (1, 1) for x in s_mx), (
+                        "Vector/Matrix SX symbols cannot be mapped"
+                    )
                     f = ca.Function("tmp", s_mx, [eq]).expand()
                     s_sx = [ca.SX.sym(x.name(), *x.shape) for x in s_mx]
                     eq_sx = f.call(s_sx)[0]

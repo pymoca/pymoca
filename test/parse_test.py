@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from conftest_parse import (
     MODEL_DIR,
     MSL4_DIR,
@@ -17,11 +18,7 @@ from conftest_parse import (
     parse_model_files,
 )
 
-from pymoca import ast
-from pymoca import parser
-from pymoca import tree
-
-import pytest
+from pymoca import ast, parser, tree
 
 
 def test_ast_element_full_name():
@@ -707,7 +704,7 @@ def test_lazy_local_shadows_import(tmp_path):
     lib_dir = tmp_path / "Lib"
     lib_dir.mkdir()
     (lib_dir / "package.mo").write_text(
-        "package Lib\n" "  import Other.X;\n" "  model M\n    X y;\n  end M;\n" "end Lib;"
+        "package Lib\n  import Other.X;\n  model M\n    X y;\n  end M;\nend Lib;"
     )
     (lib_dir / "X.mo").write_text('within Lib;\ntype X = Real(unit="local");')
     (tmp_path / "Other.mo").write_text(

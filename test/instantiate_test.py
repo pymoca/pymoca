@@ -5,6 +5,7 @@ Tests for tree.instantiate() behavior.
 
 import os
 
+import pytest
 from conftest_parse import (
     MODEL_DIR,
     check_instance_tree_is_all_instances,
@@ -15,12 +16,8 @@ from conftest_parse import (
     redeclare_expect,
 )
 
-from pymoca import ast
-from pymoca import parser
-from pymoca import tree
+from pymoca import ast, parser, tree
 from pymoca.tree._name_lookup import _find_name
-
-import pytest
 
 
 def test_instantiation_same_names():

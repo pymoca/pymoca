@@ -7,6 +7,7 @@ import copy
 import os
 import pickle
 
+import pytest
 from conftest_parse import (
     MSL4_DIR,
     _flush,
@@ -15,11 +16,7 @@ from conftest_parse import (
     parse_model_files,
 )
 
-from pymoca import ast
-from pymoca import parser
-from pymoca import tree
-
-import pytest
+from pymoca import ast, parser, tree
 
 
 def test_aircraft():
@@ -216,9 +213,9 @@ def _assert_no_child_refs(nodes):
     """Assert all ComponentRefs in the tree have no children (fully flattened)"""
     for node in nodes:
         if isinstance(node, ast.ComponentRef):
-            assert (
-                len(node.child) == 0
-            ), f"ComponentRef {node.name!r} still has children: {node.child}"
+            assert len(node.child) == 0, (
+                f"ComponentRef {node.name!r} still has children: {node.child}"
+            )
         if isinstance(node, ast.Node):
             for attr in node.__dict__:
                 val = getattr(node, attr)
@@ -462,9 +459,9 @@ def test_nested_modification_arg_scope_resolves_param():
     """
     flat = parse_and_flatten_model("NestedModificationArgScope.mo", "NestedModificationArgScope")
     assert flat.symbols["m.k"].value == 2.0
-    assert isinstance(
-        flat.symbols["m.k"].unit, tree.InstanceSymbol
-    ), "unit sub-attr must resolve to InstanceSymbol for p_unit, not stay as raw ComponentRef"
+    assert isinstance(flat.symbols["m.k"].unit, tree.InstanceSymbol), (
+        "unit sub-attr must resolve to InstanceSymbol for p_unit, not stay as raw ComponentRef"
+    )
 
 
 def test_flatten_to_tree_bouncing_ball():

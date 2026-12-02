@@ -3,6 +3,7 @@
 Tests for Modelica import semantics.
 """
 
+import pytest
 from conftest_parse import (
     MSL3_DIR,
     MSL4_DIR,
@@ -12,10 +13,7 @@ from conftest_parse import (
     parse_model_files,
 )
 
-from pymoca import ast
-from pymoca import tree
-
-import pytest
+from pymoca import ast, tree
 
 
 def test_import():

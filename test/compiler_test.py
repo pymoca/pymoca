@@ -8,9 +8,9 @@ Leave testing of pymoca details to other tests.
 import json
 import os
 
-import pymoca.compiler
-
 import pytest
+
+import pymoca.compiler
 
 FILE_DIR = os.path.dirname(os.path.realpath(__file__))
 MODEL_DIR = os.path.join(FILE_DIR, "models")

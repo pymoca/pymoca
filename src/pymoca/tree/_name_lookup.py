@@ -11,6 +11,7 @@ import copy
 from dataclasses import replace
 from typing import cast
 
+from .. import ast
 from . import LookupOptions, NameLookupError, RecursionGuard
 from .instance import (
     InstanceClass,
@@ -18,7 +19,6 @@ from .instance import (
     InstanceTree,
     InstantiationState,
 )
-from .. import ast
 
 # Predefined type names visible past an encapsulated boundary (MLS 5.3.1)
 _PREDEFINED_NAMES = (
@@ -198,7 +198,6 @@ def _find_simple_name(
 
     # Search through enclosing scopes until we find something or hit a boundary
     while True:
-
         if opts.instantiate_in_place:
             current_scope = _instantiate_class_if_needed_for_lookup(current_scope, guard, opts)
 
@@ -427,8 +426,8 @@ def _flatten_first_and_find_rest(
     # Implements part 2.3 of the outline in _find_name.
 
     # Late imports to avoid circular dependency
-    from ._instantiation import _get_lexical_parent_instance, _instantiate_class
     from ._flattening import _create_partial_flat_instance, _flatten_instance
+    from ._instantiation import _get_lexical_parent_instance, _instantiate_class
 
     # Per spec v3.5 section 5.3.2 bullet 4, class is temporarily flattened
     if (

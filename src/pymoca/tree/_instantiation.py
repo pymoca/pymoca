@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 from typing import cast
 
+from .. import ast
 from . import (
     InstantiationError,
     LookupOptions,
@@ -24,7 +25,6 @@ from .instance import (
     InstanceTree,
     InstantiationState,
 )
-from .. import ast
 
 
 def instantiate(class_tree: ast.Tree, class_name: str) -> InstanceClass:

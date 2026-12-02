@@ -10,11 +10,11 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+import pytest
+
 import pymoca
 from pymoca import parser
 from pymoca.parser import DEFAULT_MODEL_CACHE_DB
-
-import pytest
 
 
 class WorkDirState(enum.Enum):
