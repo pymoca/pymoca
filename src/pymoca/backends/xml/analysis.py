@@ -12,7 +12,7 @@ import numpy as np
 if os.environ.get("DISPLAY", "") == "":
     print("no display found. Using non-interactive Agg backend")
     mpl.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402, I100
+import matplotlib.pyplot as plt  # noqa: E402
 
 
 def plot(data: Dict[str, np.array], fields: List[str] = None, *args, **kwargs):

@@ -96,14 +96,21 @@ reportMissingImports = true
 reportMissingTypeStubs = false
 typeCheckingMode = "standard"
 
-[tool.black]
+[tool.ruff]
 line-length = 100
-target-version = ['py39', 'py310', 'py311', 'py312', 'py313']
-force-exclude = '''
-    (
-          src/pymoca/generated
-        | src/pymoca/_version.py
-        | test/generated
-        | test/libraries
-    )
-'''
+extend-exclude = [
+    "*.ipynb",
+    "src/pymoca/generated",
+    "src/pymoca/_version.py",
+    "test/generated",
+    "test/libraries",
+]
+
+[tool.ruff.lint]
+select = ["B", "C4", "E", "F", "I", "W"]
+ignore = [
+    "E501",  # line-too-long
+    # Opinionated rules that flake8-bugbear leaves off by default
+    "B904",  # raise-without-from-inside-except
+    "B905",  # zip-without-explicit-strict
+]
