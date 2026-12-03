@@ -1473,6 +1473,95 @@ def test_connect_ref_member_of_builtin_component_raises():
         )
 
 
+_NESTED_CONNECT = """
+    connector Pin
+        Real v;
+        flow Real i;
+    end Pin;
+    connector Plug
+        Pin pin;
+    end Plug;
+    model Part
+        Pin p;
+        Plug plug;
+        Real y;
+    end Part;
+    model Sub
+        Part q;
+    end Sub;
+"""
+
+
+@pytest.mark.parametrize(
+    "connect, bad",
+    [
+        ("connect(p, s.q.p)", "q"),
+        ("connect(p.v, x)", "v"),
+        ("connect(x, a.y)", "x"),
+        ("connect(p, a.y)", "y"),
+    ],
+    ids=["component_of_component", "connector_element", "local_plain", "component_plain"],
+)
+def test_connect_ref_non_connector_raises(connect, bad):
+    """A connect ref naming a non-connector is rejected (MLS 9.3)."""
+    with pytest.raises(
+        tree.ModelicaSemanticError, match=rf"Connect ref .* in M names non-connector {bad}:"
+    ):
+        _flatten_inline(
+            _NESTED_CONNECT
+            + f"""
+        model M
+            Sub s;
+            Part a;
+            Pin p;
+            Real x;
+        equation
+            {connect};
+        end M;""",
+            "M",
+        )
+
+
+def test_connect_ref_declared_expandable_member():
+    """A declared non-connector member of an expandable connector can be connected."""
+    flat = _flatten_inline(
+        """
+    connector RealOutput = output Real;
+    expandable connector Bus
+        Real sig;
+    end Bus;
+    model Src
+        RealOutput y;
+    end Src;
+    model M
+        Bus bus;
+        Src s;
+    equation
+        connect(s.y, bus.sig);
+    end M;""",
+        "M",
+    )
+    eqs = {f"{_expr_str(eq.left)} = {_expr_str(eq.right)}" for eq in flat.equations}
+    assert "s.y = bus.sig" in eqs
+
+
+def test_connect_ref_nested_connector_of_component():
+    """A connector nested in a connector of a component can be connected."""
+    flat = _flatten_inline(
+        _NESTED_CONNECT
+        + """
+    model M
+        Part a;
+        Pin p;
+    equation
+        connect(p, a.plug.pin);
+    end M;""",
+        "M",
+    )
+    eqs = {f"{_expr_str(eq.left)} = {_expr_str(eq.right)}" for eq in flat.equations}
+    assert "p.v = a.plug.pin.v" in eqs
+
+
 def test_multiple_extends_array_dim():
     """Array dimension from a second unnamed extends resolves in the correct scope.
 

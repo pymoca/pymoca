@@ -870,15 +870,17 @@ def _find_local_or_inherited_symbol(instance: InstanceClass, name: str) -> Insta
 
 
 def _connect_ref_inside(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
-    """Check that a connect ref names a component of instance, True if inside (MLS 9.1.2).
+    """Check that a connect ref names a connector of instance, True if inside (MLS 9.1.2).
 
     Raises:
+        ModelicaSemanticError: for a ref not of a form allowed by MLS 9.1
         NotImplementedError: for an undeclared member of an expandable connector (MLS 9.1.3)
         NameLookupError: for any other unknown name
     """
     scope = instance
     part = ref
     inside = True
+    depth = 0
     while True:
         sym = _find_local_or_inherited_symbol(scope, part.name)
         if sym is None:
@@ -888,10 +890,17 @@ def _connect_ref_inside(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
                     f" {scope.name} in connect ref {ref} is not supported"
                 )
             raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
-        if part is ref:
-            inside = not (
-                isinstance(sym.type, InstanceClass)
-                and sym.type.type in ("connector", "expandableconnector")
+        is_connector = isinstance(sym.type, InstanceClass) and sym.type.type in (
+            "connector",
+            "expandableconnector",
+        )
+        if depth == 0:
+            inside = not is_connector
+        in_expandable = scope.type == "expandableconnector"
+        if not (is_connector or in_expandable or (depth == 0 and part.child)):
+            raise ModelicaSemanticError(
+                f"Connect ref {ref} in {instance.full_name} names non-connector {part.name}:"
+                " only connectors of the class or of its components can be connected (MLS 9.3)"
             )
         if not part.child:
             return inside
@@ -899,6 +908,7 @@ def _connect_ref_inside(ref: ast.ComponentRef, instance: InstanceClass) -> bool:
             raise NameLookupError(f"Connect ref {ref} not found in {instance.full_name}")
         scope = sym.type
         part = part.child[0]
+        depth += 1
 
 
 def _enter_for_indices(
