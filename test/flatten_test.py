@@ -891,6 +891,12 @@ def _flatten_inline(txt, model_name):
     return flat
 
 
+def _dim(flat, name, axis=-1):
+    """First size in a flat symbol's dimension list: its int if folded, else the expression."""
+    dim = flat.symbols[name].dimensions[axis][0]
+    return dim.value if isinstance(dim, ast.Primary) else dim
+
+
 def test_expression_evaluator_via_modifications_binary():
     """_resolve_modifications evaluates a binary literal expression and sets symbol value."""
     flat = _flatten_inline(
@@ -982,6 +988,109 @@ def test_expression_evaluator_via_dimensions_componentref():
     assert len(dims) == 1
     assert isinstance(dims[0][0], ast.Primary)
     assert dims[0][0].value == 4
+
+
+@pytest.mark.parametrize(
+    "plain, modification, expected",
+    [
+        ("Real x[n]; parameter Integer n = 2;", "", 2),
+        ("Real x[n]; parameter Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; parameter Integer n = 1 + 1;", "", 2),
+        ("extends Base; Real x[n];", "(n = 3)", 3),
+        ("extends Later;", "(n = 3)", 3),
+        ("Real x[n]; parameter Count n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 1 + 1;", "", 2),
+        ("extends BaseConstant; Real x[n];", "(n = 3)", 3),
+    ],
+)
+def test_dimension_through_parameter(plain, modification, expected):
+    """A dimension reaching an integer through parameters or constants folds to it."""
+    flat = _flatten_inline(
+        f"""
+    type Count = Integer;
+    model Base parameter Integer n = 2; end Base;
+    model BaseConstant constant Integer n = 2; end BaseConstant;
+    model Later Real x[n]; parameter Integer n = 2; end Later;
+    model Plain {plain} end Plain;
+    model M Plain p{modification}; end M;""",
+        "M",
+    )
+    assert _dim(flat, next(name for name in flat.symbols if name.startswith("p.x")), 1) == expected
+
+
+def test_package_constant_name_after_dimension():
+    """A package constant keeps its flat name after a dimension uses the package."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        partial package PartialMedium
+            constant Integer nX = 1;
+            constant Real T_ref = 300;
+            constant Real T_default = T_ref;
+        end PartialMedium;
+        package R134a extends PartialMedium; end R134a;
+        partial model PartialTest
+            replaceable package Medium = PartialMedium;
+            parameter Real X_start[Medium.nX];
+            parameter Real T_start = Medium.T_default;
+        end PartialTest;
+        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+    end Lib;""",
+        "Lib.Ex",
+    )
+    assert flat.symbols["T_start"].value.name == "Medium.T_default"
+    assert not any(".PartialMedium." in name for name in flat.symbols)
+
+
+@pytest.mark.parametrize("holder", ["HolderAfter", "MidH"])
+@pytest.mark.parametrize(
+    "redeclare, expected",
+    [("redeclare Base c(n = 4)", 4), ("redeclare Two c", 2), ("redeclare Three c", 3)],
+)
+def test_dimension_member_of_redeclared_component(holder, redeclare, expected):
+    """A dimension using a later or inherited redeclared component's member folds to it."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        model Base parameter Integer n = 1; end Base;
+        model Two extends Base(n = 2); end Two;
+        model Three extends Base(n = 3); end Three;
+        model HolderAfter Real x[c.n]; replaceable Base c; end HolderAfter;
+        model BaseH replaceable Base c; end BaseH;
+        model MidH extends BaseH; Real x[c.n]; end MidH;
+        model HolderBefore replaceable Base c; Real x[c.n]; end HolderBefore;
+        model M {holder} h({redeclare}); HolderBefore b(redeclare Two c); HolderAfter a(c(n = 6)); end M;
+    end P;""",
+        "P.M",
+    )
+    assert flat.symbols["h.c.n"].value == expected
+    assert _dim(flat, "h.x") == expected
+    assert (_dim(flat, "b.x"), _dim(flat, "a.x")) == (2, 6)
+
+
+@pytest.mark.parametrize(
+    "component, sizes",
+    [
+        ("Late a(cur = per.cur);", {"e": None}),
+        ("Late a(cur(n = 5));", {"e": 5}),
+    ],
+)
+def test_dimension_using_member_of_bound_record(component, sizes):
+    """A dimension using a default that a record binding replaces stays symbolic (None)."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        record Curve parameter Integer n = 1; end Curve;
+        record Generic parameter Curve cur; end Generic;
+        model Late Real e[cur.n]; parameter Curve cur; end Late;
+        model M parameter Generic per(cur(n = 3)); {component} end M;
+    end P;""",
+        "P.M",
+    )
+    for name, size in sizes.items():
+        dim = _dim(flat, f"a.{name}")
+        assert isinstance(dim, ast.Node) if size is None else dim == size, name
 
 
 def test_generate_value_equations_variable():
@@ -1464,6 +1573,27 @@ def test_nested_redeclare_function_call_independent_of_earlier_flatten():
     names = ("p.v.c", "p.c", "q.v.c", "q.c")
     operators = [flat.symbols[n].value.operator for n in names]
     assert operators == ["F.Air.cp", "F.Air.cp", "F.Wat.cp", "F.Wat.cp"]
+
+
+@pytest.mark.parametrize("kind", ["package", "record", "model"])
+def test_local_class_constant_never_takes_default(kind):
+    """A constant of a class local to a modified component never folds to its default."""
+    flat = _flatten_inline(
+        f"""
+    model M
+        model C
+            constant Integer n = 1;
+            {kind} Loc constant Integer a = n + 1; constant Integer b = 7; end Loc;
+            Real x[Loc.a];
+            Real y[Loc.b];
+        end C;
+        C c(n = 2);
+    end M;""",
+        "M",
+    )
+    dim = _dim(flat, "c.x")
+    assert dim == 3 or not isinstance(dim, int)
+    assert _dim(flat, "c.y") == 7
 
 
 def test_clock_builtin_type():
