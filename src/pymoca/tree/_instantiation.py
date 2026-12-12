@@ -101,6 +101,14 @@ def _instantiate_class(
     if opts is None:
         opts = LookupOptions(instantiate_in_place=False)
 
+    if (
+        isinstance(orig_class, InstanceClass)
+        and isinstance(parent_instance, InstanceSymbol)
+        and not modification_environment.arguments
+    ):
+        # A component's type is already built under its symbol
+        return orig_class
+
     lexical_parent = _get_lexical_parent_instance(
         orig_class,
         parent_instance,

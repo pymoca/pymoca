@@ -653,6 +653,7 @@ def test_redeclared_component_member_references(kind, prefix, replacement, first
     assert flat.symbols["h.p"].value.name == "h.per.g"
     assert flat.symbols["h.u.x"].value.name == "h.per.g"
     assert flat.symbols["h.s"].start.name == "h.per.g"
+    assert flat.symbols["h.a"].dimensions[-1][0].value == 3
     for name in ("h.per.g", "h.p", "h.u.x"):
         assert "parameter" in flat.symbols[name].prefixes
 
