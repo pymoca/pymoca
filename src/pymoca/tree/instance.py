@@ -115,6 +115,15 @@ def element_instance_full_name(element: InstanceElement) -> str:
     return ".".join(element_instance_name_tuple(element))
 
 
+def element_path_within(
+    element: InstanceElement, ancestor: InstanceElement
+) -> tuple[str, ...] | None:
+    """Return the instance path of element relative to ancestor, or None if outside it"""
+    path = element_instance_name_tuple(element)
+    root = element_instance_name_tuple(ancestor)
+    return path[len(root) :] if path[: len(root)] == root else None
+
+
 class InstanceClass(InstanceElement, ast.Class):
     """
     Class used during instantiation and flattening of the model.

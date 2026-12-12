@@ -891,6 +891,12 @@ def _flatten_inline(txt, model_name):
     return flat
 
 
+def _dim(flat, name, axis=-1):
+    """First size in a flat symbol's dimension list: its int if folded, else the expression."""
+    dim = flat.symbols[name].dimensions[axis][0]
+    return dim.value if isinstance(dim, ast.Primary) else dim
+
+
 def test_expression_evaluator_via_modifications_binary():
     """_resolve_modifications evaluates a binary literal expression and sets symbol value."""
     flat = _flatten_inline(
@@ -982,6 +988,59 @@ def test_expression_evaluator_via_dimensions_componentref():
     assert len(dims) == 1
     assert isinstance(dims[0][0], ast.Primary)
     assert dims[0][0].value == 4
+
+
+@pytest.mark.parametrize(
+    "plain, modification, expected",
+    [
+        ("Real x[n]; parameter Integer n = 2;", "", 2),
+        ("Real x[n]; parameter Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; parameter Integer n = 1 + 1;", "", 2),
+        ("extends Base; Real x[n];", "(n = 3)", 3),
+        ("extends Later;", "(n = 3)", 3),
+        ("Real x[n]; parameter Count n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 1 + 1;", "", 2),
+        ("extends BaseConstant; Real x[n];", "(n = 3)", 3),
+    ],
+)
+def test_dimension_through_parameter(plain, modification, expected):
+    """A dimension reaching an integer through parameters or constants folds to it."""
+    flat = _flatten_inline(
+        f"""
+    type Count = Integer;
+    model Base parameter Integer n = 2; end Base;
+    model BaseConstant constant Integer n = 2; end BaseConstant;
+    model Later Real x[n]; parameter Integer n = 2; end Later;
+    model Plain {plain} end Plain;
+    model M Plain p{modification}; end M;""",
+        "M",
+    )
+    assert _dim(flat, next(name for name in flat.symbols if name.startswith("p.x")), 1) == expected
+
+
+def test_package_constant_name_after_dimension():
+    """A package constant keeps its flat name after a dimension uses the package."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        partial package PartialMedium
+            constant Integer nX = 1;
+            constant Real T_ref = 300;
+            constant Real T_default = T_ref;
+        end PartialMedium;
+        package R134a extends PartialMedium; end R134a;
+        partial model PartialTest
+            replaceable package Medium = PartialMedium;
+            parameter Real X_start[Medium.nX];
+            parameter Real T_start = Medium.T_default;
+        end PartialTest;
+        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+    end Lib;""",
+        "Lib.Ex",
+    )
+    assert flat.symbols["T_start"].value.name == "Medium.T_default"
+    assert not any(".PartialMedium." in name for name in flat.symbols)
 
 
 def test_generate_value_equations_variable():

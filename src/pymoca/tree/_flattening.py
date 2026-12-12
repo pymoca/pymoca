@@ -42,6 +42,7 @@ from .instance import (
     InstanceTree,
     InstantiationState,
     element_instance_name_tuple,
+    element_path_within,
 )
 from .. import ast
 
@@ -380,10 +381,9 @@ def _resolve_modifications(
         # Enum types have no value-attribute modifications to inherit from the type class
         modification_environment = symbol.modification_environment  # type: ignore[union-attr]
     else:
-        assert symbol.type.name is not None
-        modification_environment = cast(
-            InstanceSymbol, symbol.type.symbols[symbol.type.name]
-        ).modification_environment
+        leaf = _builtin_leaf_symbol(symbol.type)
+        assert leaf is not None, f"{symbol.name} is not of simple type"
+        modification_environment = leaf.modification_environment
 
     for arg in modification_environment.arguments:
         assert isinstance(arg.value, ast.ElementModification)
@@ -1354,11 +1354,9 @@ def _flat_name_from_scope(
     scope_class = scope.ast_ref
     if not isinstance(scope_class, ast.Class):
         return None
-    element_tuple = element_instance_name_tuple(element)
-    scope_tuple = element_instance_name_tuple(scope)
-    if element_tuple[: len(scope_tuple)] != scope_tuple:
+    relative = element_path_within(element, scope)
+    if relative is None:
         return None
-    relative = element_tuple[len(scope_tuple) :]
     current: InstanceElement | None = context
     while current is not None:
         if isinstance(current, InstanceClass) and _class_lineage_contains(current, scope_class):
@@ -1424,6 +1422,7 @@ def _resolve_name(
     # Unnamed extends (name='') must NOT be cached to avoid collision when a class
     # has multiple unnamed extends — two different extends would share the same key.
     # Named scopes are cached (update_parent_instance=True) for performance.
+    declaring_scope = scope
     if scope.instantiation_state < InstantiationState.FULL:
         scope = _instantiate_class(
             scope,
@@ -1466,8 +1465,7 @@ def _resolve_name(
     # will receive distinct clones — safe as long as consumers key off the name string
     # rather than object identity (which is the current convention).
     if (name_flat_class := ctx.name_flat_class) is not None:
-        root_tuple = tuple(ast.split_name(name_flat_class.full_instance_name))
-        if element_instance_name_tuple(element)[: len(root_tuple)] == root_tuple:
+        if element_path_within(element, name_flat_class) is not None:
             flat_name = _flatten_name(element, name_flat_class.full_instance_name)
         else:
             # element was found through the class tree so rebuild the flat name
@@ -1489,6 +1487,8 @@ def _resolve_name(
     elif flat_name in flat_class.classes:
         return cast(InstanceClass | InstanceSymbol, flat_class.classes[flat_name])
 
+    in_model = element_path_within(element, flat_class) is not None
+
     # Make copy so we can flatten name without changing originals.
     # Reparent under flat_class so full_instance_name / full_name reflect
     # the flat path (flat_name already encodes the ancestor components).
@@ -1497,16 +1497,53 @@ def _resolve_name(
     element.parent_instance = flat_class
     element.parent = flat_class
     if is_symbol:
-        # Composite lookup skips the flatten walk, so back-fill the declared literal
         symbol = cast(InstanceSymbol, element)
-        const_val = _get_constant_value(symbol)
-        if const_val is not None:
-            symbol.value = const_val
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
+        if in_model and {"parameter", "constant"} & set(symbol.prefixes):
+            # Not flattened yet (declared later or inherited): resolve the binding as the
+            # flattening pass will. Registering first stops a cyclic binding.
+            _resolve_unflattened_binding(symbol, name, declaring_scope, scope, ctx)
+        elif (const_val := _get_constant_value(symbol)) is not None:
+            symbol.value = const_val
     else:
         flat_class.classes[flat_name] = cast(InstanceClass, element)  # type: ignore[assignment]
 
     return cast(InstanceClass | InstanceSymbol, element)
+
+
+def _resolve_unflattened_binding(
+    symbol: InstanceSymbol,
+    name: str | ast.ComponentRef,
+    declaring_scope: InstanceClass,
+    instantiated_scope: InstanceClass,
+    ctx: FlatteningContext,
+) -> None:
+    """Set the value of a placeholder for a model symbol from its modified declaration.
+
+    The declaration is looked up in declaring_scope because a re-instantiated scope lacks
+    its outer modifications. A name through a class is looked up in instantiated_scope
+    instead, since that lookup instantiates the class in place in its scope.
+    """
+    if isinstance(name, ast.ComponentRef):
+        first, composite = name.name, bool(name.child)
+    else:
+        first, _, rest = ast.partition_name(name)
+        composite = bool(rest)
+    lookup_scope = declaring_scope
+    if composite and first not in declaring_scope.symbols:
+        lookup_scope = instantiated_scope
+    declared = _find_name(
+        lookup_scope,
+        name,
+        ctx.guard,
+        LookupOptions(instantiate_in_place=ctx.opts.instantiate_in_place),
+    )
+    if isinstance(declared, InstanceSymbol) and (
+        ast.is_enumeration(declared.type) or _builtin_leaf_symbol(declared.type) is not None
+    ):
+        early = copy.copy(declared)
+        _resolve_modifications(early, ctx)
+        symbol.value = early.value
 
 
 def _instantiate_element(
@@ -1585,8 +1622,8 @@ _VALUE_ATTRS = (
 )
 
 
-def _find_builtin_value_modification(type_class) -> ast.Primary | None:
-    """Find a "value" modification on the builtin leaf of type_class, if any.
+def _builtin_leaf_symbol(type_class) -> InstanceSymbol | None:
+    """Find the synthetic builtin member that carries the attributes of a simple type.
 
     For a symbol typed directly as a builtin, the leaf is type_class's own
     same-named synthetic member. For a type that is itself an alias one or more
@@ -1600,19 +1637,28 @@ def _find_builtin_value_modification(type_class) -> ast.Primary | None:
     if ast_name in InstanceTree.BUILTIN_TYPES:
         builtin_sym = type_class.symbols.get(ast_name)
         if isinstance(builtin_sym, InstanceSymbol):
-            for arg in builtin_sym.modification_environment.arguments:
-                if (
-                    isinstance(arg.value, ast.ElementModification)
-                    and arg.value.component.name == "value"
-                    and arg.value.modifications
-                ):
-                    mod_val = arg.value.modifications[0]
-                    if isinstance(mod_val, ast.Primary):
-                        return mod_val
+            return builtin_sym
     for ext in type_class.extends:
-        found = _find_builtin_value_modification(ext)
+        found = _builtin_leaf_symbol(ext)
         if found is not None:
             return found
+    return None
+
+
+def _find_builtin_value_modification(type_class) -> ast.Primary | None:
+    """Find a "value" modification on the builtin leaf of type_class, if any."""
+    builtin_sym = _builtin_leaf_symbol(type_class)
+    if builtin_sym is None:
+        return None
+    for arg in builtin_sym.modification_environment.arguments:
+        if (
+            isinstance(arg.value, ast.ElementModification)
+            and arg.value.component.name == "value"
+            and arg.value.modifications
+        ):
+            mod_val = arg.value.modifications[0]
+            if isinstance(mod_val, ast.Primary):
+                return mod_val
     return None
 
 
