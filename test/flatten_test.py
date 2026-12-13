@@ -1163,10 +1163,17 @@ def test_constant_bound_to_modified_constant(plain, expected):
     assert equation.right.value == expected
 
 
-def test_redeclared_package_constant_flat_name():
-    """A constant of a redeclared package keeps its flat name through the package."""
+@pytest.mark.parametrize(
+    "medium, modification",
+    [
+        ("replaceable package Medium = PartialMedium;", "(redeclare package Medium = R134a)"),
+        ("package Medium = R134a;", ""),
+    ],
+)
+def test_package_constant_through_extends(medium, modification):
+    """A constant inherited by a package keeps its flat name."""
     flat = _flatten_inline(
-        """
+        f"""
     package Lib
         partial package PartialMedium
             constant Integer nS = 1;
@@ -1176,16 +1183,17 @@ def test_redeclared_package_constant_flat_name():
         end PartialMedium;
         package R134a extends PartialMedium(nS = 2); end R134a;
         partial model PartialTest
-            replaceable package Medium = PartialMedium;
+            {medium}
             parameter Real T_start = Medium.T_default;
             parameter Real X_start[Medium.nX];
         end PartialTest;
-        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+        model Ex extends PartialTest{modification}; end Ex;
     end Lib;""",
         "Lib.Ex",
     )
     assert "Medium.nX" in flat.symbols
     assert not any(".PartialMedium." in name for name in flat.symbols)
+    assert flat.symbols["T_start"].value.name == "Medium.T_default"
 
 
 def test_dimension_parameter_binding_cycle():

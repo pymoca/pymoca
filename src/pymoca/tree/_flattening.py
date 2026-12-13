@@ -1579,7 +1579,7 @@ def _resolve_name(
                     name_flat_class=None,
                     bindings_in_progress=ctx.bindings_in_progress | {flat_name},
                 )
-                _resolve_unflattened_binding(symbol, name, declaring_scope, scope, binding_ctx)
+                _resolve_unflattened_binding(symbol, name, declaring_scope, binding_ctx)
                 ctx.placeholders[flat_name] = copy.copy(symbol)
         return cast(InstanceClass | InstanceSymbol, element)
 
@@ -1609,7 +1609,7 @@ def _resolve_name(
         elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
-            _resolve_unflattened_binding(symbol, name, declaring_scope, scope, ctx)
+            _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
         elif (const_val := _get_constant_value(symbol)) is not None:
             symbol.value = const_val
     else:
@@ -1634,28 +1634,15 @@ def _resolve_unflattened_binding(
     symbol: InstanceSymbol,
     name: str | ast.ComponentRef,
     declaring_scope: InstanceClass,
-    instantiated_scope: InstanceClass,
     ctx: FlatteningContext,
 ) -> None:
     """Set the value of a placeholder for a model symbol from its modified declaration.
 
     The declaration is looked up in declaring_scope because a re-instantiated scope lacks
-    its outer modifications. A name through a class is looked up in instantiated_scope
-    instead, since that lookup instantiates the class in place in its scope.
+    its outer modifications.
     """
-    if isinstance(name, ast.ComponentRef):
-        first, composite = name.name, bool(name.child)
-    else:
-        first, _, rest = ast.partition_name(name)
-        composite = bool(rest)
-    lookup_scope = declaring_scope
-    if composite and isinstance(
-        _find_name(declaring_scope, first, ctx.guard, LookupOptions(instantiate_in_place=False)),
-        ast.Class,
-    ):
-        lookup_scope = instantiated_scope
     declared = _find_name(
-        lookup_scope,
+        declaring_scope,
         name,
         ctx.guard,
         LookupOptions(instantiate_in_place=ctx.opts.instantiate_in_place),
@@ -1708,6 +1695,17 @@ def _instantiate_element(
         )
         parent_instance = parent
 
+    if is_symbol and isinstance(element, InstanceSymbol):
+        inherited = _instantiate_inherited_symbol(
+            element,
+            guard=guard,
+            opts=opts,
+            update_parent_instance=update_parent_instance,
+            target_state=target_state,
+        )
+        if inherited is not None:
+            return inherited
+
     class_to_instantiate = element.parent if is_symbol else element
     assert class_to_instantiate is not None
     assert parent_instance is not None
@@ -1725,6 +1723,41 @@ def _instantiate_element(
         return cast(InstanceSymbol, instance.symbols[element.name])
     else:
         return instance
+
+
+def _instantiate_inherited_symbol(
+    symbol: InstanceSymbol,
+    *,
+    guard: RecursionGuard,
+    opts: LookupOptions,
+    update_parent_instance: bool,
+    target_state: InstantiationState,
+) -> InstanceSymbol | None:
+    """Instantiate a symbol inherited through unnamed extends instances.
+
+    The extends instances are instantiated from their nearest named ancestor, since
+    instantiating one alone drops the modifications of its extends clause. Returns None
+    when symbol is not inherited by a class.
+    """
+    owner = symbol.parent_instance
+    if not (isinstance(owner, InstanceClass) and not owner.name):
+        return None
+    while isinstance(owner, InstanceClass) and not owner.name:
+        owner = owner.parent_instance
+    if not (isinstance(owner, InstanceClass) and isinstance(owner.parent_instance, InstanceClass)):
+        return None
+    instance = _instantiate_class(
+        owner,
+        ast.ClassModification(),
+        owner.parent_instance,
+        guard=guard,
+        opts=opts,
+        update_parent_instance=update_parent_instance,
+        target_state=target_state,
+    )
+    assert symbol.name is not None
+    found = _find_name(instance, symbol.name, guard, replace(opts, search_parent=False))
+    return found if isinstance(found, InstanceSymbol) else None
 
 
 # ---------------------------------------------------------------------------
