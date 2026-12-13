@@ -18,6 +18,7 @@ from conftest_parse import (
 from pymoca import ast
 from pymoca import parser
 from pymoca import tree
+from pymoca.tree import _flattening
 
 import pytest
 
@@ -1009,6 +1010,7 @@ def test_expression_evaluator_via_dimensions_componentref():
         ("parameter Integer n = 1; Real x[n + 1];", "(n = k)", 4),
         ("Real x[n]; parameter Integer n = 1;", "(n = k)", 3),
         ("parameter Integer n = 1; C x[n];", "(n = k)", 3),
+        ("Real x[n]; parameter Integer n = m; parameter Integer m = 2;", "(m = 3)", 3),
         ("parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];", "", 2),
         (
             "parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];",
@@ -1035,6 +1037,62 @@ def test_dimension_through_parameter(plain, modification, expected):
         "M",
     )
     assert _dim(flat, next(name for name in flat.symbols if name.startswith("p.x")), 1) == expected
+
+
+def test_dimension_parameter_inherited_two_levels():
+    """A dimension through a parameter inherited two extends deep takes its modified value."""
+    flat = _flatten_inline(
+        """
+    record R parameter Integer n = 2; end R;
+    model Base0 parameter Integer j = 1; parameter R r(n = 3); end Base0;
+    model Base1 extends Base0; parameter Integer k = j; parameter Integer l = r.n; end Base1;
+    model Base1m extends Base0(j = 7); parameter Integer k = j; end Base1m;
+    model Sub extends Base1; Real x[k]; Real y[l]; end Sub;
+    model SubM extends Base1m; Real x[k]; end SubM;
+    model SubOuter extends Base1(j = 5); Real x[k]; end SubOuter;
+    model Sub1 extends Base0; parameter Integer l = r.n; Real y[l]; end Sub1;
+    model M
+        Sub a(j = 3, r(n = 5));
+        Sub b(r(n = 7));
+        Sub c;
+        SubM d;
+        SubM e(j = 2);
+        SubOuter f;
+        SubOuter g(j = 10);
+        Sub1 h(r(n = 5));
+    end M;""",
+        "M",
+    )
+    expected = {
+        "a.x": 3,
+        "a.y": 5,
+        "b.x": 1,
+        "b.y": 7,
+        "c.x": 1,
+        "c.y": 3,
+        "d.x": 7,
+        "e.x": 2,
+        "f.x": 5,
+        "g.x": 10,
+        "h.y": 5,
+    }
+    assert {name: _dim(flat, name) for name in expected} == expected
+
+
+def test_dimension_constant_of_modified_outer_package():
+    """A dimension through a modified package outside the model never folds to the default."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package Two extends PM(nS = 2); end Two;
+        package Three = PM(nS = 3);
+        model M Real z[Two.nX]; Real w[Three.nX]; end M;
+    end Lib;""",
+        "Lib.M",
+    )
+    for name, size in (("z", 2), ("w", 3)):
+        assert isinstance(dim := _dim(flat, name), ast.Node) or dim == size
 
 
 def test_package_constant_name_after_dimension():
@@ -1105,6 +1163,89 @@ def test_dimension_expression_keeps_operand_symbols(model):
     }
     values = {name: flat.symbols[name].value for name in ("n", "m")}
     assert {name: getattr(v, "value", v) for name, v in values.items()} == {"n": 2, "m": 3}
+
+
+@pytest.mark.parametrize(
+    "plain, expected",
+    [
+        ("constant Integer m = 2; constant Integer n = m;", 3),
+        ("constant Integer n = m; constant Integer m = 2;", 3),
+        ("constant Integer m = 2; constant Integer n = 2 * m;", 6),
+        ("constant Integer n = 2 * m; constant Integer m = 2;", 6),
+    ],
+)
+def test_constant_bound_to_modified_constant(plain, expected):
+    """A constant bound to a modified constant takes the modified value."""
+    flat = _flatten_inline(
+        f"""
+    model Plain {plain} Real x[n]; Real y = n; end Plain;
+    model M Plain p(m = 3); end M;""",
+        "M",
+    )
+    value = flat.symbols["p.n"].value
+    assert getattr(value, "value", value) == expected
+    assert flat.symbols["p.x"].dimensions[1][0].value == expected
+    (equation,) = [e for e in flat.equations if e.left.name == "p.y"]
+    assert equation.right.value == expected
+
+
+def test_redeclared_package_constant_flat_name():
+    """A constant of a redeclared package keeps its flat name through the package."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        partial package PartialMedium
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+            constant Real T_ref = 300;
+            constant Real T_default = T_ref;
+        end PartialMedium;
+        package R134a extends PartialMedium(nS = 2); end R134a;
+        partial model PartialTest
+            replaceable package Medium = PartialMedium;
+            parameter Real T_start = Medium.T_default;
+            parameter Real X_start[Medium.nX];
+        end PartialTest;
+        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+    end Lib;""",
+        "Lib.Ex",
+    )
+    assert "Medium.nX" in flat.symbols
+    assert not any(".PartialMedium." in name for name in flat.symbols)
+
+
+def test_dimension_parameter_binding_cycle():
+    """A cyclic parameter binding leaves a dimension symbolic instead of recursing."""
+    flat = _flatten_inline(
+        """
+    model Plain Real x[n]; parameter Integer n = m; parameter Integer m = n; end Plain;
+    model Inner parameter Integer n = 1; end Inner;
+    model Mod
+        Inner i(n = a);
+        parameter Integer a = b;
+        parameter Integer b = a;
+        Real x[a];
+    end Mod;
+    model M Plain p; Mod q; end M;""",
+        "M",
+    )
+    assert isinstance(flat.symbols["q.x"].dimensions[1][0], ast.ComponentRef)
+    assert isinstance(flat.symbols["p.x"].dimensions[1][0], ast.ComponentRef)
+
+
+def test_dimension_parameter_chain_resolved_once(monkeypatch):
+    """Each parameter of a chain flattened later has its binding resolved once."""
+    resolve = _flattening._resolve_unflattened_binding
+    calls = []
+
+    def count(symbol, *args, **kwargs):
+        calls.append(symbol.name)
+        return resolve(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(_flattening, "_resolve_unflattened_binding", count)
+    chain = " ".join(f"parameter Integer n{i} = n{i + 1} + 1;" for i in range(9))
+    _flatten_inline(f"model M Real x[n0]; {chain} parameter Integer n9 = 1; end M;", "M")
+    assert max(calls.count(name) for name in set(calls)) == 1
 
 
 @pytest.mark.parametrize(
