@@ -14,7 +14,7 @@ import math
 import operator
 import sys
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast, overload
 
 import numpy as np
@@ -60,6 +60,9 @@ class FlatteningContext:
     name_flat_class: InstanceClass | None = None
     prefix: str | None = None
     iteration_variables: frozenset[str] = frozenset()
+    bindings_in_progress: frozenset[str] = frozenset()
+    # Not-yet-flattened model symbols with resolved bindings, by flat name
+    placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
 
 
 def flatten_instance(
@@ -124,6 +127,7 @@ def _flatten_instance(
     guard: RecursionGuard | None = None,
     opts: LookupOptions | None = None,
     prefix: str = "",
+    placeholders: dict[str, InstanceSymbol] | None = None,
 ) -> None:
     """Flatten an instance class
 
@@ -133,6 +137,7 @@ def _flatten_instance(
     :param guard: Cycle detection state shared across a single operation
     :param opts: Name lookup options (instantiate_in_place, search flags, etc.)
     :param prefix: The prefix for the current instance
+    :param placeholders: Placeholder symbols shared across the recursion
     :return: None
 
     The passed instance may be updated by fully instantiating elements as needed.
@@ -184,7 +189,11 @@ def _flatten_instance(
         guard = RecursionGuard()
     if opts is None:
         opts = LookupOptions()
-    ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
+    if placeholders is None:
+        placeholders = {}
+    ctx = FlatteningContext(
+        flat_class=flat_class, guard=guard, opts=opts, placeholders=placeholders
+    )
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
@@ -252,6 +261,7 @@ def _flatten_instance(
                 guard=guard,
                 opts=opts,
                 prefix=flat_name,
+                placeholders=placeholders,
             )
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
@@ -299,6 +309,7 @@ def _flatten_instance(
             guard=guard,
             opts=opts,
             prefix=prefix,
+            placeholders=placeholders,
         )
 
     # 1.7 Resolve references in equations and algorithms
@@ -1226,7 +1237,10 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
     if isinstance(value, (int, float, bool, str)):
         return ast.Primary(value=value)
     if isinstance(value, InstanceSymbol):
-        return _resolve_param_ref(value.name, flat_class, seen)
+        if value.name in flat_class.symbols:
+            return _resolve_param_ref(value.name, flat_class, seen)
+        # A modification-value placeholder carries its own binding
+        return _fold_flat_value(value.value, flat_class, seen | {value.name})
     if isinstance(value, ast.ComponentRef) and not value.child:
         return _resolve_param_ref(value.name, flat_class, seen)
     if isinstance(value, ast.Expression) and str(value.operator) == "size":
@@ -1537,7 +1551,9 @@ def _resolve_name(
     # will receive distinct clones — safe as long as consumers key off the name string
     # rather than object identity (which is the current convention).
     if (name_flat_class := ctx.name_flat_class) is not None:
-        if element_path_within(element, name_flat_class) is not None:
+        relative = element_path_within(element, name_flat_class)
+        model_symbol = relative is not None and not _in_nested_package(element, len(relative))
+        if relative is not None:
             flat_name = _flatten_name(element, name_flat_class.full_instance_name)
         else:
             # element was found through the class tree so rebuild the flat name
@@ -1548,6 +1564,23 @@ def _resolve_name(
         element.name = flat_name
         element.parent_instance = name_flat_class
         element.parent = name_flat_class
+        symbol = cast(InstanceSymbol, element)
+        if is_symbol and model_symbol and {"parameter", "constant"} & set(symbol.prefixes):
+            # The clone's scope lacks outer modifications, so take the modified binding
+            registered = name_flat_class.symbols.get(flat_name)
+            if registered is None:
+                registered = ctx.placeholders.get(flat_name)
+            if registered is not None:
+                symbol.value = _scalar_to_primary(registered.value)
+            elif flat_name not in ctx.bindings_in_progress:
+                binding_ctx = replace(
+                    ctx,
+                    flat_class=name_flat_class,
+                    name_flat_class=None,
+                    bindings_in_progress=ctx.bindings_in_progress | {flat_name},
+                )
+                _resolve_unflattened_binding(symbol, name, declaring_scope, scope, binding_ctx)
+                ctx.placeholders[flat_name] = copy.copy(symbol)
         return cast(InstanceClass | InstanceSymbol, element)
 
     flat_class = ctx.flat_class
@@ -1571,7 +1604,9 @@ def _resolve_name(
     if is_symbol:
         symbol = cast(InstanceSymbol, element)
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
-        if in_model and {"parameter", "constant"} & set(symbol.prefixes):
+        if (placeholder := ctx.placeholders.get(flat_name)) is not None:
+            symbol.value = placeholder.value
+        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
             _resolve_unflattened_binding(symbol, name, declaring_scope, scope, ctx)
@@ -1581,6 +1616,18 @@ def _resolve_name(
         flat_class.classes[flat_name] = cast(InstanceClass, element)  # type: ignore[assignment]
 
     return cast(InstanceClass | InstanceSymbol, element)
+
+
+def _in_nested_package(element: InstanceElement, depth: int) -> bool:
+    """Whether one of the depth - 1 instances enclosing element is a package"""
+    current = element.parent_instance
+    for _ in range(depth - 1):
+        if not isinstance(current, InstanceClass):
+            return False
+        if current.type == "package":
+            return True
+        current = current.parent_instance
+    return False
 
 
 def _resolve_unflattened_binding(
@@ -1602,7 +1649,10 @@ def _resolve_unflattened_binding(
         first, _, rest = ast.partition_name(name)
         composite = bool(rest)
     lookup_scope = declaring_scope
-    if composite and first not in declaring_scope.symbols:
+    if composite and isinstance(
+        _find_name(declaring_scope, first, ctx.guard, LookupOptions(instantiate_in_place=False)),
+        ast.Class,
+    ):
         lookup_scope = instantiated_scope
     declared = _find_name(
         lookup_scope,
@@ -1615,7 +1665,7 @@ def _resolve_unflattened_binding(
     ):
         early = copy.copy(declared)
         _resolve_modifications(early, ctx)
-        symbol.value = early.value
+        symbol.value = _scalar_to_primary(early.value)
 
 
 def _instantiate_element(
@@ -1744,6 +1794,11 @@ def _get_constant_value(isym: InstanceSymbol):
     ):
         return isym.value
     return _find_builtin_value_modification(isym.type)
+
+
+def _scalar_to_primary(val):
+    """Wrap a raw Python scalar in an ast.Primary, leaving other values unchanged."""
+    return ast.Primary(value=val) if isinstance(val, (int, float, bool, str)) else val
 
 
 def _to_ast_value(val):
