@@ -1002,6 +1002,13 @@ def test_expression_evaluator_via_dimensions_componentref():
         ("Real x[n]; constant Integer n = 2;", "(n = 3)", 3),
         ("Real x[n]; constant Integer n = 1 + 1;", "", 2),
         ("extends BaseConstant; Real x[n];", "(n = 3)", 3),
+        ("parameter Integer n = 1; Real x[n];", "(n = k)", 3),
+        ("parameter Integer m = 2; parameter Integer n = m; Real x[n];", "(m = 3)", 3),
+        ("parameter Integer m = 2; parameter Integer n = m + 1; Real x[n];", "", 3),
+        ("parameter Integer m = 2; parameter Integer n = m; Real x[n + 1];", "", 3),
+        ("parameter Integer n = 1; Real x[n + 1];", "(n = k)", 4),
+        ("Real x[n]; parameter Integer n = 1;", "(n = k)", 3),
+        ("parameter Integer n = 1; C x[n];", "(n = k)", 3),
     ],
 )
 def test_dimension_through_parameter(plain, modification, expected):
@@ -1009,11 +1016,12 @@ def test_dimension_through_parameter(plain, modification, expected):
     flat = _flatten_inline(
         f"""
     type Count = Integer;
+    connector C Real e; flow Real f; end C;
     model Base parameter Integer n = 2; end Base;
     model BaseConstant constant Integer n = 2; end BaseConstant;
     model Later Real x[n]; parameter Integer n = 2; end Later;
     model Plain {plain} end Plain;
-    model M Plain p{modification}; end M;""",
+    model M parameter Integer k = 3; Plain p{modification}; end M;""",
         "M",
     )
     assert _dim(flat, next(name for name in flat.symbols if name.startswith("p.x")), 1) == expected
@@ -1069,6 +1077,26 @@ def test_dimension_member_of_redeclared_component(holder, redeclare, expected):
     assert (_dim(flat, "b.x"), _dim(flat, "a.x")) == (2, 6)
 
 
+@pytest.mark.parametrize("model", ["Derived", "Later"])
+def test_dimension_expression_keeps_operand_symbols(model):
+    """An expression dimension leaves its operands' prefixes, values and dimensions."""
+    flat = _flatten_inline(
+        """
+    type Count = Integer;
+    model Base parameter Count n = 2; parameter Count m = 3; end Base;
+    model Derived extends Base; Real x[(n + 1) * m]; end Derived;
+    model Later Real x[(n + 1) * m]; parameter Count n = 2; parameter Count m = 3; end Later;""",
+        model,
+    )
+    assert isinstance(x := _dim(flat, "x", 0), ast.Node) or x == 9
+    assert {name: flat.symbols[name].prefixes for name in ("n", "m")} == {
+        "n": ["parameter"],
+        "m": ["parameter"],
+    }
+    values = {name: flat.symbols[name].value for name in ("n", "m")}
+    assert {name: getattr(v, "value", v) for name, v in values.items()} == {"n": 2, "m": 3}
+
+
 @pytest.mark.parametrize(
     "component, sizes",
     [
@@ -1113,6 +1141,23 @@ def test_generate_value_equations_variable():
     }
     assert "x" in eq_map, "Expected value equation for x"
     assert isinstance(eq_map["x"], ast.Primary) and eq_map["x"].value == 3.0
+
+
+def test_dimension_expression_adds_no_package_constant():
+    """An expression dimension with a package constant operand adds no flat symbol for it."""
+    flat = _flatten_inline(
+        """
+    partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+    package Two extends PM(nS = 2); end Two;
+    model Vol
+        replaceable package Medium = PM;
+        parameter Integer n = 3; Real P[n];
+        Real t[size(P, 1) + Medium.nS]; Real u[Medium.nX];
+    end Vol;
+    model M Vol v(redeclare package Medium = Two); end M;""",
+        "M",
+    )
+    assert sorted(flat.symbols) == ["v.Medium.nX", "v.P", "v.n", "v.t", "v.u"]
 
 
 def test_generate_value_equations_parameter_retained():
