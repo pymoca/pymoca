@@ -30,6 +30,7 @@ from . import (
 from ._instantiation import (
     _VARIABILITY_ORDER,
     _get_lexical_parent_instance,
+    _has_constraining_modifiers,
     _instantiate_class,
     instantiate,
 )
@@ -63,6 +64,8 @@ class FlatteningContext:
     bindings_in_progress: frozenset[str] = frozenset()
     # Not-yet-flattened model symbols with resolved bindings, by flat name
     placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
+    # Inside an element whose constraining-clause modifiers are not applied
+    constrained: bool = False
 
 
 def flatten_instance(
@@ -128,6 +131,7 @@ def _flatten_instance(
     opts: LookupOptions | None = None,
     prefix: str = "",
     placeholders: dict[str, InstanceSymbol] | None = None,
+    constrained: bool = False,
 ) -> None:
     """Flatten an instance class
 
@@ -192,7 +196,11 @@ def _flatten_instance(
     if placeholders is None:
         placeholders = {}
     ctx = FlatteningContext(
-        flat_class=flat_class, guard=guard, opts=opts, placeholders=placeholders
+        flat_class=flat_class,
+        guard=guard,
+        opts=opts,
+        placeholders=placeholders,
+        constrained=constrained,
     )
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
@@ -262,6 +270,9 @@ def _flatten_instance(
                 opts=opts,
                 prefix=flat_name,
                 placeholders=placeholders,
+                constrained=constrained
+                or _has_constraining_modifiers(symbol)
+                or _has_constraining_modifiers(flat_symbol.type),
             )
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
@@ -310,6 +321,7 @@ def _flatten_instance(
             opts=opts,
             prefix=prefix,
             placeholders=placeholders,
+            constrained=constrained,
         )
 
     # 1.7 Resolve references in equations and algorithms
@@ -1543,6 +1555,7 @@ def _resolve_name(
         )
     else:
         element = found
+    constrained = ctx.constrained or _within_constraining_modifiers(element)
 
     # Deduplication against name_flat_class.symbols is intentionally skipped: entries
     # there may have been registered by _flatten_instance's direct path without updating
@@ -1552,7 +1565,6 @@ def _resolve_name(
     # rather than object identity (which is the current convention).
     if (name_flat_class := ctx.name_flat_class) is not None:
         relative = element_path_within(element, name_flat_class)
-        model_symbol = relative is not None and not _in_nested_package(element, len(relative))
         if relative is not None:
             flat_name = _flatten_name(element, name_flat_class.full_instance_name)
         else:
@@ -1565,14 +1577,14 @@ def _resolve_name(
         element.parent_instance = name_flat_class
         element.parent = name_flat_class
         symbol = cast(InstanceSymbol, element)
-        if is_symbol and model_symbol and {"parameter", "constant"} & set(symbol.prefixes):
+        if is_symbol and relative is not None and {"parameter", "constant"} & set(symbol.prefixes):
             # The clone's scope lacks outer modifications, so take the modified binding
             registered = name_flat_class.symbols.get(flat_name)
             if registered is None:
                 registered = ctx.placeholders.get(flat_name)
             if registered is not None:
                 symbol.value = _scalar_to_primary(registered.value)
-            elif flat_name not in ctx.bindings_in_progress:
+            elif flat_name not in ctx.bindings_in_progress and not constrained:
                 binding_ctx = replace(
                     ctx,
                     flat_class=name_flat_class,
@@ -1606,7 +1618,7 @@ def _resolve_name(
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
         if (placeholder := ctx.placeholders.get(flat_name)) is not None:
             symbol.value = placeholder.value
-        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
+        elif in_model and not constrained and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
             _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
@@ -1618,15 +1630,13 @@ def _resolve_name(
     return cast(InstanceClass | InstanceSymbol, element)
 
 
-def _in_nested_package(element: InstanceElement, depth: int) -> bool:
-    """Whether one of the depth - 1 instances enclosing element is a package"""
-    current = element.parent_instance
-    for _ in range(depth - 1):
-        if not isinstance(current, InstanceClass):
-            return False
-        if current.type == "package":
+def _within_constraining_modifiers(element: InstanceElement) -> bool:
+    """Return whether element or an enclosing instance has constraining-clause modifiers."""
+    node: InstanceElement | None = element
+    while node is not None:
+        if _has_constraining_modifiers(node):
             return True
-        current = current.parent_instance
+        node = getattr(node, "parent_instance", None)
     return False
 
 
@@ -1647,6 +1657,18 @@ def _resolve_unflattened_binding(
         ctx.guard,
         LookupOptions(instantiate_in_place=ctx.opts.instantiate_in_place),
     )
+    if (
+        isinstance(declared, InstanceSymbol)
+        and declared.instantiation_state < InstantiationState.FULL
+    ):
+        declared = _instantiate_element(
+            declared,
+            declaring_scope,
+            ast.ClassModification(),
+            guard=ctx.guard,
+            opts=ctx.opts,
+            update_parent_instance=False,
+        )
     if isinstance(declared, InstanceSymbol) and (
         ast.is_enumeration(declared.type) or _builtin_leaf_symbol(declared.type) is not None
     ):

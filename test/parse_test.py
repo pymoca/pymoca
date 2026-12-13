@@ -1085,9 +1085,12 @@ def test_constraining_clause_stored():
         replaceable model HT = PHT constrainedby PHT(redeclare package Medium = Medium);
         replaceable PTP a, b constrainedby PTP;
         PTP c;
+        Pipe p(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));
     end M;"""
     )
     m = ast_tree.classes["M"]
+    redeclared = m.symbols["p"].class_modification.arguments[0].value.constraining_clause
+    assert redeclared.class_modification.arguments[0].value.component.name == "nS"
     ht = m.classes["HT"].constraining_clause
     assert ht.component.name == "PHT"
     assert ht.class_modification.arguments[0].value.name == "Medium"

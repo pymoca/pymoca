@@ -688,6 +688,7 @@ class ShortClassDefinition(Node):
         self.component: ComponentRef = ComponentRef()
         self.class_modification: ClassModification = ClassModification()
         self.replaceable: bool = False
+        self.constraining_clause: ConstrainingClause | None = None
         super().__init__(**kwargs)
 
     def __repr__(self):

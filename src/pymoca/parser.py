@@ -1328,8 +1328,7 @@ class ASTListener(ModelicaListener):
         else:
             self.ast[ctx] = self.ast[ctx.short_class_definition()]
         self.ast[ctx].replaceable = True
-        if ctx.component_clause1() is not None:
-            self._set_constraining_clause(self.ast[ctx], ctx.constraining_clause())
+        self._set_constraining_clause(self.ast[ctx], ctx.constraining_clause())
 
     def exitConstraining_clause(self, ctx: ModelicaParser.Constraining_clauseContext):
         class_mod = ctx.class_modification()

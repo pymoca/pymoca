@@ -1184,6 +1184,25 @@ def _short_class_modifiers(element: InstanceClass) -> list[ast.ClassModification
     return args
 
 
+def _has_constraining_modifiers(
+    element: InstanceElement, redeclares: list[ast.ClassModificationArgument] | None = None
+) -> bool:
+    """Return whether element is declared or redeclared with a modified constraining clause."""
+    if getattr(element, "constrained", False):
+        return True
+    declarations = [getattr(element, "ast_ref", None)]
+    for redeclare in [getattr(element, "redeclared_by", None), *(redeclares or [])]:
+        if redeclare is not None:
+            value = redeclare.value
+            declarations += value.symbol_list if isinstance(value, ast.ComponentClause) else [value]
+    for declaration in declarations:
+        clause = getattr(declaration, "constraining_clause", None)
+        if clause is not None and clause.class_modification is not None:
+            if clause.class_modification.arguments:
+                return True
+    return False
+
+
 def _apply_redeclares(
     element: InstanceClass | InstanceSymbol,
     modification_environment: ast.ClassModification,
@@ -1245,6 +1264,8 @@ def _apply_redeclares(
         raise ModelicaSemanticError(
             f"Redeclare class {redeclare_name} not found in scope {scope_class.full_name}"
         )
+    # MLS 7.3.2: constraining-clause modifiers apply in any subsequent redeclaration
+    constrained = _has_constraining_modifiers(element, redeclares)
     element.redeclared_by = apply_redeclare
     # A class redeclared by an outer modification (`Medium = Medium`) stands for its replacement
     outer_args: list[ast.ClassModificationArgument] = []
@@ -1259,6 +1280,7 @@ def _apply_redeclares(
         outer = pending[-1] if pending else redeclare_class.redeclared_by
         if outer is None or not isinstance(outer.value, ast.ShortClassDefinition):
             break
+        constrained = constrained or _has_constraining_modifiers(redeclare_class, pending)
         # MLS 7.3.2: the stepped-over declaration's modifiers apply to its replacement
         env_args = redeclare_class.modification_environment.arguments
         outer_mod = outer.value.class_modification
@@ -1325,6 +1347,8 @@ def _apply_redeclares(
     )
     redeclare_class = extends_list_instantiated[0]
     redeclare_class.replaceable = redeclare.replaceable
+    # The replacement of a component is not parented under it, so mark both
+    element.constrained = redeclare_class.constrained = constrained
     if isinstance(element, InstanceClass):
         redeclared = element
     # Next cases are InstanceSymbol
