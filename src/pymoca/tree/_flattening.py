@@ -340,15 +340,11 @@ def _resolve_dimensions(
                 # no base-vs-derived asymmetry, so name_flat_class is not needed.
                 resolved = _resolve_name(elem, instance, ctx)
                 if isinstance(resolved, InstanceSymbol):
-                    val = resolved.value
-                    if isinstance(val, ast.Primary):
-                        val = val.value
-                    if not isinstance(val, (int, float)):
-                        const_val = _get_constant_value(resolved)
-                        if isinstance(const_val, ast.Primary):
-                            val = const_val.value
-                    if isinstance(val, (int, float)):
-                        dim_list[i] = ast.Primary(value=int(val))
+                    folded = _fold_flat_value(resolved.value, ctx.flat_class, {resolved.name})
+                    if folded is None:
+                        folded = _get_constant_value(resolved)
+                    if isinstance(folded, ast.Primary) and isinstance(folded.value, (int, float)):
+                        dim_list[i] = ast.Primary(value=int(folded.value))
             elif isinstance(elem, ast.Expression):
                 try:
                     result = _resolve_expression(elem, instance, ctx)
@@ -360,6 +356,11 @@ def _resolve_dimensions(
                     FlatteningError,
                 ):
                     result = None
+                if not isinstance(result, (int, float)):
+                    # Operands bound to other parameters fold through their flat values
+                    flat_elem = _flatten_expression_crefs(elem, instance, ctx)
+                    folded = _fold_flat_value(flat_elem, ctx.flat_class, set())
+                    result = folded.value if folded is not None else None
                 if isinstance(result, (int, float)):
                     dim_list[i] = ast.Primary(value=int(result))
 
@@ -589,6 +590,9 @@ def _flatten_expression_crefs(
     resolved in scope and renamed relative to name_flat_class (MLS §5.6.2 point B).
     Operands that cannot be resolved are left unchanged.
     """
+    if ctx.name_flat_class is None:
+        # Naming relative to flat_class itself would register premature flat symbols
+        ctx = replace(ctx, name_flat_class=ctx.flat_class)
     result = copy.deepcopy(expr)
     _rewrite_operand_list(result.operands, scope, ctx)
     return result
