@@ -62,6 +62,9 @@ class FlatteningContext:
     name_flat_class: InstanceClass | None = None
     prefix: str | None = None
     iteration_variables: frozenset[str] = frozenset()
+    bindings_in_progress: frozenset[str] = frozenset()
+    # Not-yet-flattened model symbols with resolved bindings, by flat name
+    placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
 
 
 def flatten_instance(
@@ -1214,7 +1217,10 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
     if isinstance(value, (int, float, bool, str)):
         return ast.Primary(value=value)
     if isinstance(value, InstanceSymbol):
-        return _resolve_param_ref(value.name, flat_class, seen)
+        if value.name in flat_class.symbols:
+            return _resolve_param_ref(value.name, flat_class, seen)
+        # A modification-value placeholder carries its own binding
+        return _fold_flat_value(value.value, flat_class, seen | {value.name})
     if isinstance(value, ast.ComponentRef) and not value.child:
         return _resolve_param_ref(value.name, flat_class, seen)
     if isinstance(value, ast.Expression) and str(value.operator) == "size":
@@ -1538,7 +1544,9 @@ def _resolve_name(
     # will receive distinct clones — safe as long as consumers key off the name string
     # rather than object identity (which is the current convention).
     if (name_flat_class := ctx.name_flat_class) is not None:
-        if element_path_within(element, name_flat_class) is not None:
+        relative = element_path_within(element, name_flat_class)
+        model_symbol = relative is not None and not _in_nested_package(element)
+        if relative is not None:
             flat_name = _flatten_name(element, name_flat_class.full_instance_name)
         else:
             # element was found through the class tree so rebuild the flat name
@@ -1549,6 +1557,23 @@ def _resolve_name(
         element.name = flat_name
         element.parent_instance = name_flat_class
         element.parent = name_flat_class
+        symbol = cast(InstanceSymbol, element)
+        if is_symbol and model_symbol and {"parameter", "constant"} & set(symbol.prefixes):
+            # The clone's scope lacks outer modifications, so take the modified binding
+            registered = name_flat_class.symbols.get(flat_name)
+            if registered is None:
+                registered = ctx.placeholders.get(flat_name)
+            if registered is not None:
+                symbol.value = _scalar_to_primary(registered.value)
+            elif flat_name not in ctx.bindings_in_progress:
+                binding_ctx = replace(
+                    ctx,
+                    flat_class=name_flat_class,
+                    name_flat_class=None,
+                    bindings_in_progress=ctx.bindings_in_progress | {flat_name},
+                )
+                _resolve_unflattened_binding(symbol, name, declaring_scope, binding_ctx)
+                ctx.placeholders[flat_name] = copy.copy(symbol)
         return cast(InstanceClass | InstanceSymbol, element)
 
     flat_class = ctx.flat_class
@@ -1573,7 +1598,9 @@ def _resolve_name(
     if is_symbol:
         symbol = cast(InstanceSymbol, element)
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
-        if in_model and {"parameter", "constant"} & set(symbol.prefixes):
+        if (placeholder := ctx.placeholders.get(flat_name)) is not None:
+            symbol.value = placeholder.value
+        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
             _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
@@ -1604,9 +1631,10 @@ def _in_nested_package(element: InstanceElement) -> bool:
     depth = 0
     in_replacement = False
     while isinstance(node, InstanceClass):
-        # Unnamed extends are not nested classes, but an unnamed replacement type is a level
-        in_replacement = not node.name and isinstance(node.parent_instance, InstanceSymbol)
-        depth += bool(node.name) or in_replacement
+        # Unnamed extends are not nested classes
+        parent = node.parent_instance
+        in_replacement = isinstance(parent, InstanceSymbol) and parent.redeclared_by is not None
+        depth += bool(node.name)
         node = node.parent_instance
     if depth != 2 or not in_replacement or not isinstance(owner, InstanceClass) or owner.name:
         return depth >= 2
@@ -1639,7 +1667,7 @@ def _resolve_unflattened_binding(
     if ast.is_enumeration(declared.type) or _builtin_leaf_symbol(declared.type) is not None:
         early = copy.copy(declared)
         _resolve_modifications(early, ctx)
-        symbol.value = early.value
+        symbol.value = _scalar_to_primary(early.value)
 
 
 def _instantiate_element(
@@ -1781,6 +1809,11 @@ def _get_constant_value(isym: InstanceSymbol):
     ):
         return isym.value
     return _find_builtin_value_modification(isym.type)
+
+
+def _scalar_to_primary(val):
+    """Wrap a raw Python scalar in an ast.Primary, leaving other values unchanged."""
+    return ast.Primary(value=val) if isinstance(val, (int, float, bool, str)) else val
 
 
 def _to_ast_value(val):

@@ -850,12 +850,13 @@ def test_redeclared_component_dimension_uses_replacement_package(medium, size):
     package V
         package PM
             constant Integer nS = 1;
+            constant Integer nX = nS;
         end PM;
         package Air extends PM(nS = 2); end Air;
         package Moist extends PM(nS = 3); end Moist;
-        partial model Base replaceable package Medium = PM; Real X[Medium.nS]; end Base;
+        partial model Base replaceable package Medium = PM; Real X[Medium.nX]; end Base;
         partial model PartialVol extends Base; Real q; end PartialVol;
-        model Vol extends PartialVol; equation q = Medium.nS; end Vol;
+        model Vol extends PartialVol; equation q = Medium.nX; end Vol;
         model Kept
             replaceable package Medium = PM;
             replaceable PartialVol vol(redeclare package Medium = Medium);
@@ -865,9 +866,8 @@ def test_redeclared_component_dimension_uses_replacement_package(medium, size):
         "V.M",
     )
     assert flat.symbols["k.vol.X"].dimensions[-1][0].value == size
-    assert [n for n in flat.symbols if n.endswith("nS")] == ["k.vol.Medium.nS"]
-    value = flat.symbols["k.vol.Medium.nS"].value
-    assert getattr(value, "value", value) == size
+    constants = {n: s.value.value for n, s in flat.symbols.items() if n.endswith("nX")}
+    assert constants == {"k.vol.Medium.nX": size}
 
 
 @pytest.mark.parametrize("nested", ["record", "package"])
