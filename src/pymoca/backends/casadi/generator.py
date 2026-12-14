@@ -150,6 +150,17 @@ def _with_value(node, name: str, value):
     return result
 
 
+def _casadi_function_name(name: str, taken: Iterable[str]) -> str:
+    """Map a Modelica class name to a CasADi Function name not in taken."""
+    base = ca.Function.fix_name(name)
+    taken = set(taken)
+    candidate, i = base, 1
+    while candidate in taken:
+        i += 1
+        candidate = ca.Function.fix_name("{}_{}".format(base, i))
+    return candidate
+
+
 class GeneratorWalker(TreeWalker):
     """TreeWalker that skips processing of annotations"""
 
@@ -1355,9 +1366,10 @@ class Generator(TreeListener):
         output_expr = ca.substitute(
             [values[output] for output in outputs], tmp, [values[t] for t in tmp]
         )
-        # function_name is a fully qualified Modelica class name (dot-separated),
-        # which CasADi does not accept as a Function name.
-        func = ca.Function(function_name.replace(".", "_"), inputs, output_expr)
+        casadi_name = _casadi_function_name(
+            function_name, (f.name() for f in self.functions.values())
+        )
+        func = ca.Function(casadi_name, inputs, output_expr)
         self.functions[function_name] = func
 
         return func

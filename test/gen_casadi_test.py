@@ -3344,6 +3344,86 @@ def test_function_dedup_name_dot_free():
     assert func.name() == "Branch_f"
 
 
+@pytest.mark.parametrize("inline_functions", [True, False])
+def test_quoted_function_names(inline_functions):
+    """Functions with quoted names get valid, distinct CasADi Function names."""
+    txt = """
+    package P
+        function 'my f'
+            input Real u;
+            output Real y;
+        algorithm
+            y := u + 1;
+        end 'my f';
+        function 'a b'
+            input Real u;
+            output Real y;
+        algorithm
+            y := 2 * u;
+        end 'a b';
+        function a_b_
+            input Real u;
+            output Real y;
+        algorithm
+            y := 3 * u;
+        end a_b_;
+        model M
+            Real x = 'my f'(1);
+            Real z = 'a b'(1) + a_b_(1);
+        end M;
+    end P;
+    """
+    ast_tree = parser.parse(txt)
+    options = {"inline_functions": inline_functions}
+    flat_tree = tree.flatten(ast_tree, ast.ComponentRef.from_string("P.M"))
+    generator = gen_casadi.Generator(flat_tree, "P.M", _merge_default_options(options))
+    gen_casadi.GeneratorWalker().walk(generator, flat_tree)
+
+    names = sorted(f.name() for f in generator.functions.values())
+    assert names == ["P_a_b_", "P_a_b_2", "P_my_f_"]
+
+    model = gen_casadi.generate(parser.parse(txt), "P.M", options)
+    states = [v.symbol for v in model.alg_states]
+    residual = ca.Function("residual", states, [ca.vertcat(*model.equations)])
+    values = {"x": 2.0, "z": 5.0}
+    assert np.allclose(residual(*[values[str(s)] for s in states]).full(), 0.0)
+
+
+def test_function_names_casadi_rejects():
+    """Function names CasADi reserves or that lack a leading letter are fixed."""
+    txt = """
+    function jac
+        input Real u;
+        output Real y;
+    algorithm
+        y := u + 1;
+    end jac;
+    function '2 f'
+        input Real u;
+        output Real y;
+    algorithm
+        y := 2 * u;
+    end '2 f';
+    function '+'
+        input Real u;
+        output Real y;
+    algorithm
+        y := 3 * u;
+    end '+';
+    model M
+        Real x = jac(1) + '2 f'(1) + '+'(1);
+    end M;
+    """
+    ast_tree = parser.parse(txt)
+    flat_tree = tree.flatten(ast_tree, ast.ComponentRef.from_string("M"))
+    options = _merge_default_options({"inline_functions": False})
+    generator = gen_casadi.Generator(flat_tree, "M", options)
+    gen_casadi.GeneratorWalker().walk(generator, flat_tree)
+
+    names = sorted(f.name() for f in generator.functions.values())
+    assert names == ["a_", "a_2_f_", "jac1"]
+
+
 @pytest.mark.parametrize(
     "call, expected",
     [
