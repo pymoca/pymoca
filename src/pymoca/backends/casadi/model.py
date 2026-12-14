@@ -9,6 +9,7 @@ import casadi as ca
 import numpy as np
 
 from pymoca.ast import split_name
+from pymoca.tree import ModelicaSemanticError
 
 from ._options import _merge_default_options
 from .alias_relation import AliasRelation
@@ -392,6 +393,16 @@ class Model:
                     new_vars.append(old_var)
 
             setattr(self, vgroup, new_vars)
+
+        # Distinct names can give the same element name, such as a scalar 'x[1]' with
+        # unquote_identifiers and the first element of an array x
+        names = set()
+        for vgroup in ["states", "der_states", "alg_states", "inputs", "parameters", "constants"]:
+            for var in getattr(self, vgroup):
+                name = var.symbol.name()
+                if name in names:
+                    raise ModelicaSemanticError(f"Two variables have the name {name}")
+                names.add(name)
 
         if len(self.equations) > 0:
             self.equations = ca.substitute(self.equations, symbols, values)
