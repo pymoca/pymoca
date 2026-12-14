@@ -5387,6 +5387,274 @@ def test_flatten_quoted_class_name_lookup():
     assert model.parameters[0].value == 3.0
 
 
+_QUOTED_FLAT_MODEL = """
+package 'Tank'
+  model 'Tank'
+    parameter Real 'tank.area' = 2.0;
+    input Real 'q.in'(fixed = true);
+    Real 'tank.h[1]'(start = 1.0, fixed = true);
+    Real 'tank.h[2]';
+  equation
+    'tank.area' * der('tank.h[1]') = 'q.in';
+    'tank.h[2]' = 2.0 * 'tank.h[1]';
+  end 'Tank';
+end 'Tank';
+"""
+
+
+def test_unquote_identifiers_flat_names(tmp_path):
+    """Quoted flat names such as 'tank.h[1]' become variables with that plain name."""
+    (tmp_path / "Tank.mo").write_text(_QUOTED_FLAT_MODEL)
+    model = transfer_model(str(tmp_path), "'Tank'.'Tank'", {"unquote_identifiers": True})
+
+    assert [v.symbol.name() for v in model.states] == ["tank.h[1]"]
+    assert [v.symbol.name() for v in model.alg_states] == ["tank.h[2]"]
+    assert [v.symbol.name() for v in model.inputs] == ["q.in"]
+    assert [p.symbol.name() for p in model.parameters] == ["tank.area"]
+    assert model.parameters[0].value == 2.0
+
+
+_QUOTED_HIERARCHICAL_MODEL = r"""
+package 'P'
+  function 'f'
+    input Real 'u';
+    output Real 'y';
+  algorithm
+    'y' := 2 * 'u';
+  end 'f';
+  model 'Tank'
+    parameter Real 'area' = 2.0;
+    Real 'h'(start = 1, fixed = true);
+    Real 'q in';
+  equation
+    'area' * der('h') = 'q in';
+  end 'Tank';
+  model 'Sys'
+    'Tank' 'my tank'('area' = 3.0, 'q in' = 1.0);
+    Real 'h\'s'[2];
+    Real 'g' = 'f'('my tank'.'h');
+  equation
+    for 'i' in 1:2 loop
+      'h\'s'['i'] = 'i' * 'my tank'.'h';
+    end for;
+  end 'Sys';
+end 'P';
+"""
+
+
+def test_unquote_identifiers_hierarchical():
+    """Each quoted part of the flat names of a hierarchical model is unquoted."""
+    model = generate_model(
+        parser.parse(_QUOTED_HIERARCHICAL_MODEL), "'P'.'Sys'", {"unquote_identifiers": True}
+    )
+    assert [v.symbol.name() for v in model.states] == ["my tank.h"]
+    assert [v.symbol.name() for v in model.alg_states] == ["my tank.q in", "h's", "g"]
+    assert [p.symbol.name() for p in model.parameters] == ["my tank.area"]
+    assert model.parameters[0].value == 3.0
+
+
+_QUOTED_ARRAY_MODEL = """
+model 'A'
+  model 'Reach'
+    Real 'h.up'[2](start = {1.0, 2.0});
+  equation
+    der('h.up') = -'h.up';
+  end 'Reach';
+  parameter Real 'c.p'[2] = {1.0, 2.0};
+  Real 'c.M'[2, 3];
+  'Reach' 'r 1';
+equation
+  for i in 1:2 loop
+    'c.M'[i, :] = fill('c.p'[i] * 'r 1'.'h.up'[i], 3);
+  end for;
+end 'A';
+"""
+
+
+def test_unquote_identifiers_array_with_dots():
+    """The elements of an array with a quoted, dotted name: 'c.p'[2] has c.p[1] and c.p[2]."""
+    options = {"unquote_identifiers": True, "expand_vectors": True}
+    model = generate_model(parser.parse(_QUOTED_ARRAY_MODEL), "'A'", options)
+
+    assert [p.symbol.name() for p in model.parameters] == ["c.p[1]", "c.p[2]"]
+    assert [p.value for p in model.parameters] == [1.0, 2.0]
+    assert [v.symbol.name() for v in model.states] == ["r 1.h.up[1]", "r 1.h.up[2]"]
+    assert [v.start for v in model.states] == [1.0, 2.0]
+    assert [v.symbol.name() for v in model.alg_states] == [
+        "c.M[1,1]",
+        "c.M[1,2]",
+        "c.M[1,3]",
+        "c.M[2,1]",
+        "c.M[2,2]",
+        "c.M[2,3]",
+    ]
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (
+            """
+            package Medium constant Integer n = 2; end Medium;
+            model M package medium = Medium; Real v[medium.n]; equation v = fill(1, medium.n); end M;
+            """,
+            ["v[1]", "v[2]"],
+        ),
+        (
+            """
+            package 'Medium' constant Integer n = 2; end 'Medium';
+            model M
+              package 'medium' = 'Medium';
+              Real 'v.w'['medium'.n];
+            equation
+              'v.w' = fill(1, 'medium'.n);
+            end M;
+            """,
+            ["v.w[1]", "v.w[2]"],
+        ),
+    ],
+)
+def test_unquote_identifiers_package_alias_dimension(model, expected):
+    """A dimension given by a constant of a package alias: the flat symbol medium.n has fewer
+    dimension entries than name parts."""
+    options = {"expand_vectors": True}
+    unquoted = generate_model(parser.parse(model), "M", {**options, "unquote_identifiers": True})
+    assert [v.symbol.name() for v in unquoted.alg_states] == expected
+
+
+def test_unquote_identifiers_keeps_parsed_tree():
+    """generate_model unquotes a copy, the tree its caller parsed keeps its quotes."""
+    ast_tree = parser.parse(_QUOTED_FLAT_MODEL)
+    model = generate_model(ast_tree, "'Tank'.'Tank'", {"unquote_identifiers": True})
+    assert [v.symbol.name() for v in model.states] == ["tank.h[1]"]
+
+    model = generate_model(ast_tree, "'Tank'.'Tank'", {})
+    assert [v.symbol.name() for v in model.states] == ["'tank.h[1]'"]
+
+
+def test_unquote_identifiers_off_keeps_quotes(tmp_path):
+    """Without the option, 'x' and x are distinct variables (MLS 2.3.1)."""
+    (tmp_path / "M.mo").write_text("model M Real 'x'; Real x; equation x = 'x'; 'x' = 1; end M;")
+    model = transfer_model(str(tmp_path), "M", {})
+    assert [v.symbol.name() for v in model.alg_states] == ["'x'", "x"]
+
+    with pytest.raises(ModelicaSemanticError, match="'x' and x in M both map to x"):
+        transfer_model(str(tmp_path), "M", {"unquote_identifiers": True})
+
+
+def test_unquote_identifiers_flat_name_collision():
+    """A quoted name part with a dot that unquotes to another flat name is an error."""
+    ast_tree = parser.parse(
+        "model A Real b; end A; model C A a; Real 'a.b'; end C; model M C c; end M;"
+    )
+    with pytest.raises(ModelicaSemanticError, match=r"c\.a\.b and c\.'a\.b' in M"):
+        generate_model(ast_tree, "M", {"unquote_identifiers": True, "check_balanced": False})
+
+
+def test_unquote_identifiers_loop_index_collision():
+    """A quoted loop index that unquotes to the name of another element is an error."""
+    ast_tree = parser.parse(
+        """
+        model M
+          parameter Real i = 1;
+          Real x[2];
+        equation
+          for 'i' in 1:2 loop
+            x['i'] = 10 * 'i' + i;
+          end for;
+        end M;
+        """
+    )
+    options = {"unquote_identifiers": True, "expand_vectors": True}
+    with pytest.raises(ModelicaSemanticError, match="Loop index 'i' and name i both map to i"):
+        generate_model(ast_tree, "M", options)
+
+
+def test_unquote_identifiers_loop_index_hides_element():
+    """A loop index may hide an element with the same quoted name, as Base Modelica writes it."""
+    ast_tree = parser.parse(
+        """
+        model 'M'
+          parameter Real 'i' = 1;
+          Real 'x'[2];
+        equation
+          for 'i' in 1:2 loop
+            'x'['i'] = 10 * 'i';
+          end for;
+        end 'M';
+        """
+    )
+    options = {"expand_vectors": True}
+    quoted = generate_model(ast_tree, "'M'", options)
+    unquoted = generate_model(ast_tree, "'M'", {**options, "unquote_identifiers": True})
+
+    assert [v.symbol.name() for v in unquoted.alg_states] == ["x[1]", "x[2]"]
+    for model in (quoted, unquoted):
+        x = ca.vertcat(*[v.symbol for v in model.alg_states])
+        residuals = ca.Function("r", [x], [ca.vertcat(*model.equations)])
+        assert list(np.array(residuals([0, 0])).ravel()) == [-10.0, -20.0]
+
+
+def test_unquote_identifiers_expanded_name_collision():
+    """A scalar 'x[1]' and the first element of an array x get the same name when expanded."""
+    ast_tree = parser.parse(
+        """
+        model M
+          Real 'x[1]';
+          Real x[2];
+        equation
+          'x[1]' = 5;
+          x = {1, 2};
+        end M;
+        """
+    )
+    options = {"unquote_identifiers": True, "expand_vectors": True}
+    with pytest.raises(ModelicaSemanticError, match=r"Two variables have the name x\[1\]"):
+        generate_model(ast_tree, "M", options)
+
+
+def test_unquote_identifiers_apostrophe():
+    """An escaped apostrophe followed by a dot cannot be unquoted: 'a\\'b'.x is ambiguous."""
+    ast_tree = parser.parse(
+        """
+        model A
+          Real x[2](each start = 1);
+        equation
+          der(x) = -x;
+        end A;
+        model M
+          A 'a\\'b';
+        end M;
+        """
+    )
+    options = {"unquote_identifiers": True, "expand_vectors": True}
+    with pytest.raises(ModelicaSemanticError, match="apostrophe followed by a dot"):
+        generate_model(ast_tree, "M", options)
+
+
+def test_unquote_identifiers_lazy_library(tmp_path):
+    """Quoted names of a MODELICAPATH library, parsed when flattening needs it, are unquoted."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "Lib.mo").write_text(
+        "package Lib model 'Tank' Real 'h'; equation 'h' = 1; end 'Tank'; end Lib;"
+    )
+    (tmp_path / "M.mo").write_text("model 'M' Lib.'Tank' 't 1'; end 'M';")
+    model = transfer_model(
+        str(tmp_path), "'M'", {"unquote_identifiers": True, "modelicapath": [str(lib)]}
+    )
+    assert [v.symbol.name() for v in model.alg_states] == ["t 1.h"]
+
+
+def test_unquote_identifiers_lookup_keeps_quotes(tmp_path):
+    """Name lookup keeps the quotes, so 'Lib'.k does not find Lib.k (MLS 2.3.1)."""
+    (tmp_path / "Lib.mo").write_text("package Lib constant Real k = 4.0; end Lib;")
+    (tmp_path / "M.mo").write_text("model M Real x; equation x = 'Lib'.k; end M;")
+    # An unresolved name is reported when the CasADi model is generated
+    with pytest.raises(KeyError):
+        transfer_model(str(tmp_path), "M", {"unquote_identifiers": True})
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 
