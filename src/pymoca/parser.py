@@ -5,6 +5,7 @@ Modelica parse Tree to AST tree.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import logging
@@ -16,9 +17,12 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from threading import get_ident
 from typing import Any, cast as _cast
 
 import antlr4
@@ -1573,8 +1577,147 @@ def _initialize_cache_db(conn: sqlite3.Connection, cache_expiration_days: int) -
     conn.commit()
 
 
-# Tracks which database files have already been initialised in this process.
 _initialized_dbs: set[Path] = set()
+_CacheKey = tuple[str, str]
+# Pending cache entries are written early beyond this size.
+_MAX_PENDING_BYTES = 64 * 2**20
+
+
+@dataclass
+class _CacheDb:
+    conn: sqlite3.Connection
+    inserts: dict[_CacheKey, bytes] = field(default_factory=dict)
+    hits: set[_CacheKey] = field(default_factory=set)
+    pending_bytes: int = 0
+
+    def parse(self, txt: str, trace: bool, always_update_last_hit: bool) -> ModelicaFile:
+        key = (_calculate_txt_hash(txt), pymoca.__version__)
+        if key in self.inserts:
+            # Callers can mutate the tree, so each parse needs its own copy.
+            return pickle.loads(self.inserts[key])
+
+        # Plain read: BEGIN IMMEDIATE would serialize parallel workers on every hit.
+        row = self.conn.execute(
+            "SELECT last_hit, data FROM models WHERE txt_hash=? AND pymoca_version=?", key
+        ).fetchone()
+        if row is not None:
+            last_hit, data = row
+            try:
+                file = pickle.loads(data)
+            except pickle.UnpicklingError:
+                logger.warning("Model with hash '%s' (%s) failed to unpickle", *key)
+                file = None
+            if file is not None:
+                logger.debug("Model with hash '%s' (%s) found in cache", *key)
+                yesterday = _microseconds_since_epoch(timedelta(days=-1))
+                if always_update_last_hit or last_hit < yesterday:
+                    self.hits.add(key)
+                return file
+
+        logger.debug("Model with hash '%s' (%s) not in cache", *key)
+        file = _parse_text(txt, trace=trace)
+        data = pickle.dumps(file)
+        self.inserts[key] = data
+        self.pending_bytes += len(data)
+        return file
+
+    def flush(self) -> None:
+        if not self.inserts and not self.hits:
+            return
+
+        # Acquire the writer lock only after parsing.
+        try:
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                now = _microseconds_since_epoch()
+                # last_hit + 1: the Windows clock is coarse.
+                self.conn.executemany(
+                    "UPDATE models SET last_hit = max(last_hit + 1, ?) "
+                    "WHERE txt_hash = ? AND pymoca_version = ?",
+                    ((now, *key) for key in self.hits),
+                )
+                # OR REPLACE: another process may have stored the entry.
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO models (txt_hash, pymoca_version, data, last_hit) "
+                    "VALUES (?, ?, ?, ?)",
+                    ((*key, data, now) for key, data in self.inserts.items()),
+                )
+        finally:
+            self.inserts.clear()
+            self.hits.clear()
+            self.pending_bytes = 0
+
+
+class _CacheBatch:
+    """Own the connections shared by nested text_cache blocks."""
+
+    def __init__(self) -> None:
+        self.owner: int | None = get_ident()
+        self.databases: dict[Path, _CacheDb | None] = {}
+
+    def database(self, path: Path, expiration_days: int) -> _CacheDb | None:
+        # Remember a failed open so we only wait for setup once per scan.
+        if path not in self.databases:
+            self.databases[path] = _open_cache_db(path, expiration_days)
+        return self.databases[path]
+
+    def flush(self, path: Path, db: _CacheDb) -> None:
+        try:
+            db.flush()
+        except sqlite3.DatabaseError as exc:
+            logger.warning("Could not write model cache %s: %s", path, exc)
+
+    def close(self) -> None:
+        self.owner = None
+        for path, db in self.databases.items():
+            if db is None:
+                continue
+            try:
+                self.flush(path, db)
+            finally:
+                db.conn.close()
+        self.databases.clear()
+
+
+@dataclass(frozen=True)
+class _TextCacheSettings:
+    folder: Path | None = None
+    bypass: bool = False
+    batch: _CacheBatch | None = None
+
+    def active_batch(self) -> _CacheBatch | None:
+        # A copied context can outlive its block or run on another thread.
+        if self.batch is not None and self.batch.owner == get_ident():
+            return self.batch
+        return None
+
+
+# Frozen, so one shared default instance is safe
+_DEFAULT_TEXT_CACHE_SETTINGS = _TextCacheSettings()
+_text_cache_settings = ContextVar("text_cache_settings", default=_DEFAULT_TEXT_CACHE_SETTINGS)
+
+
+@contextlib.contextmanager
+def text_cache(
+    *, model_cache_folder: str | os.PathLike | None = None, bypass_cache: bool | None = None
+) -> Iterator[None]:
+    """Share a text cache across parses, including lazy MODELICAPATH loads.
+
+    Nested blocks inherit omitted settings. Explicit parse arguments take precedence.
+    The outermost block writes successful parses once per database, even on error.
+    """
+    outer = _text_cache_settings.get()
+    folder = outer.folder if model_cache_folder is None else Path(model_cache_folder)
+    bypass = outer.bypass if bypass_cache is None else bypass_cache
+    parent = outer.active_batch()
+    batch = parent or _CacheBatch()
+    token = _text_cache_settings.set(_TextCacheSettings(folder, bypass, batch))
+    try:
+        yield
+    finally:
+        _text_cache_settings.reset(token)
+        if parent is None:
+            batch.close()
 
 
 def _calculate_txt_hash(txt: str):
@@ -1611,41 +1754,29 @@ def parse(
     cache_db: str = DEFAULT_MODEL_CACHE_DB,
     cache_expiration_days: int = 30,
     always_update_last_hit: bool = False,
-    bypass_cache: bool = False,
+    bypass_cache: bool | None = None,
 ) -> ast.Tree:
-    """
-    Parse the Modelica code given in text and return the Abstract Syntax Tree (AST).
-
-    This function uses a cache to avoid re-parsing the same text multiple times. The
-    cache is stored in a SQLite database file. The cache entries are pruned based on
-    their last access time. If an entry has not been accessed for a certain number of
-    days (defined by cache_expiration_days), it is removed from the cache.
+    """Parse Modelica source into an AST, using the SQLite text cache.
 
     Args:
         txt (str): The Modelica code to parse.
-        trace (bool, optional): If True, the parser will print debug information. Default
-            is False
-        model_cache_folder (Path, optional): The folder where the cache database is
-            stored. If not provided, a default location based on the operating system is
-            used.
-        cache_db (str, optional): The name of the cache database file. Default is
-            DEFAULT_MODEL_CACHE_DB.
-        cache_expiration_days (int, optional): The number of days after which a cache
-            entry is considered expired and is pruned. Defaultis 30.
-        always_update_last_hit (bool, optional): If True, the last access time of a
-            cache entry is always updated when it is accessed. If False, the last access
-            time is only updated if it is more than a day old. Default is False.
-        bypass_cache (bool, optional): If True, the cache is bypassed and the parsing is
-            performed directly. Default is False.
+        trace (bool, optional): Print parser debug information.
+        model_cache_folder (Path, optional): Folder of the cache database. Defaults
+            to the enclosing text_cache() setting, then to the platform cache folder.
+        cache_db (str, optional): File name of the cache database.
+        cache_expiration_days (int, optional): Entries not hit for this many days
+            are pruned.
+        always_update_last_hit (bool, optional): Refresh the hit time on every hit
+            instead of at most once a day.
+        bypass_cache (bool, optional): Parse without the cache. Defaults to the
+            enclosing text_cache() setting, then to False.
 
     Returns:
         ast.Tree: The AST of the parsed Modelica code
 
     Raises:
         ModelicaSyntaxError: If there is a syntax error in the Modelica code.
-        FileNotFoundError: If the specified cache folder does not exist.
-        OSError: If there is an error creating the cache folder.
-
+        OSError: If the cache folder cannot be created.
     """
     modelica_file = parse_text(
         txt,
@@ -1666,138 +1797,72 @@ def parse_text(
     cache_db: str = DEFAULT_MODEL_CACHE_DB,
     cache_expiration_days: int = 30,
     always_update_last_hit: bool = False,
-    bypass_cache: bool = False,
+    bypass_cache: bool | None = None,
 ) -> ModelicaFile:
     """Parse the Modelica code given in text and return the parsed ModelicaFile."""
+    settings = _text_cache_settings.get()
+    if bypass_cache is None:
+        bypass_cache = settings.bypass
     if bypass_cache:
         return _parse_text(txt, trace=trace)
-
-    pymoca_version = pymoca.__version__
-
-    # Do not use caching if we have a dirty work tree, as the source
-    # code can't be uniquely identified.
-    if pymoca_version.endswith(".dirty"):
+    if pymoca.__version__.endswith(".dirty"):
         logger.debug("Bypassing cache because working directory is dirty")
         return _parse_text(txt, trace=trace)
 
-    if model_cache_folder is not None:
-        db_folder = model_cache_folder
+    folder = model_cache_folder or settings.folder or _get_default_cache_path()
+    path = (folder / cache_db).absolute()
+    batch = settings.active_batch()
+    if batch is None:
+        db = _open_cache_db(path, cache_expiration_days)
     else:
-        db_folder = _get_default_cache_path()
-    db_folder.mkdir(parents=True, exist_ok=True)
+        db = batch.database(path, cache_expiration_days)
 
-    full_db_path = db_folder / cache_db
-    conn = sqlite3.connect(full_db_path, isolation_level=None, timeout=30)
+    if db is None:
+        return _parse_text(txt, trace=trace)
+    if batch is not None:
+        file = db.parse(txt, trace, always_update_last_hit)
+        if db.pending_bytes > _MAX_PENDING_BYTES:
+            batch.flush(path, db)
+        return file
 
-    cursor = conn.cursor()
+    with contextlib.closing(db.conn):
+        file = db.parse(txt, trace, always_update_last_hit)
+        db.flush()
+        return file
 
-    if full_db_path not in _initialized_dbs:
+
+def _open_cache_db(path: Path, cache_expiration_days: int) -> _CacheDb | None:
+    """Initialize each cache once per process. Retry a failed open on the next scan."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, isolation_level=None, timeout=30)
+    if path in _initialized_dbs:
+        return _CacheDb(conn)
+
+    try:
+        _initialize_cache_db(conn, cache_expiration_days)
+    except sqlite3.OperationalError as exc:
+        # WAL setup can race with another worker.
+        conn.close()
+        logger.debug("Cannot initialize model cache %s, parsing without cache: %s", path, exc)
+        return None
+    except sqlite3.DatabaseError:
+        # Recreating is cheaper than an integrity check of a multi-GB cache.
+        conn.close()
+        logger.warning("Model cache database is corrupt, recreating...")
         try:
+            for suffix in ("", "-wal", "-shm"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(f"{path}{suffix}")
+            conn = sqlite3.connect(path, isolation_level=None, timeout=30)
             _initialize_cache_db(conn, cache_expiration_days)
-        except sqlite3.OperationalError:
-            # Transient contention, not corruption: SQLITE_BUSY/SQLITE_LOCKED
-            # map to OperationalError, and opening a WAL database uses a fixed
-            # internal retry loop (not the busy timeout), so parallel workers
-            # racing at startup can hit "database is locked". Skip the cache
-            # for this parse; initialization is retried on the next one.
-            logger.debug("Model cache database is locked, parsing without cache")
+        except (OSError, sqlite3.DatabaseError) as exc:
+            # Windows cannot remove files that another process has open.
             conn.close()
-            return _parse_text(txt, trace=trace)
-        except sqlite3.DatabaseError:
-            # A corrupt or truncated cache file surfaces as a DatabaseError on
-            # first access. Recreating it is far cheaper than the full-file
-            # PRAGMA integrity_check we used to run on every worker startup,
-            # which scans the entire (multi-GB) cache and serializes parallel
-            # test runs.
-            logger.warning("Model cache database is corrupt, recreating...")
-            conn.close()
-            try:
-                for suffix in ("", "-wal", "-shm"):
-                    try:
-                        os.remove(f"{full_db_path}{suffix}")
-                    except FileNotFoundError:
-                        pass
-                conn = sqlite3.connect(full_db_path, isolation_level=None, timeout=30)
-                _initialize_cache_db(conn, cache_expiration_days)
-            except OSError:
-                # On Windows the files cannot be removed while another process
-                # has them open. Skip the cache for this parse rather than
-                # break every concurrent worker by deleting files under them.
-                logger.debug("Cannot recreate model cache database, parsing without cache")
-                return _parse_text(txt, trace=trace)
-            except sqlite3.DatabaseError:
-                # Another process may be recreating the database concurrently.
-                logger.debug("Model cache database is unusable, parsing without cache")
-                conn.close()
-                return _parse_text(txt, trace=trace)
+            logger.debug("Cannot recreate model cache %s, parsing without cache: %s", path, exc)
+            return None
 
-        cursor = conn.cursor()
-        _initialized_dbs.add(full_db_path)
-
-    # Check if the txt exists in the database
-    txt_hash = _calculate_txt_hash(txt)
-
-    # The cache-hit lookup is read-only and is by far the hottest path. In WAL
-    # mode reads never block other readers or the single writer, so we issue a
-    # plain autocommit SELECT instead of taking the exclusive write lock that
-    # BEGIN IMMEDIATE acquires. Wrapping this read in BEGIN IMMEDIATE would
-    # serialize every parallel xdist worker on each cache hit, making parallel
-    # runs slower than serial ones.
-    cursor.execute(
-        "SELECT last_hit, data FROM models WHERE txt_hash=? AND pymoca_version=?",
-        (txt_hash, pymoca_version),
-    )
-    result = cursor.fetchone()
-
-    file = None
-
-    if result:
-        logger.debug(f"Model with hash '{txt_hash}' ({pymoca_version}) found in cache")
-        last_hit, pickled_data = result
-
-        yesterday = _microseconds_since_epoch(timedelta(days=-1))
-
-        if always_update_last_hit or last_hit < yesterday:
-            cursor.execute("BEGIN IMMEDIATE;")
-            # Sometimes Windows time resolution is a bit coarse, so we make
-            # sure that if we update the last_hit time, it is actually newer
-            # than the previous one.
-            cursor.execute(
-                "UPDATE models SET last_hit = max(last_hit + 1, ?) WHERE txt_hash = ? "
-                "AND pymoca_version = ?",
-                (_microseconds_since_epoch(), txt_hash, pymoca_version),
-            )
-            conn.commit()
-        try:
-            file = pickle.loads(pickled_data)
-        except pickle.UnpicklingError:
-            logger.warning(f"Model with hash '{txt_hash}' ({pymoca_version}) failed to unpickle")
-    else:
-        logger.debug(f"Model with hash '{txt_hash}' ({pymoca_version}) not in cache")
-
-    if file is None:
-        # We get here if we didn't find anything in the cache, or if the
-        # unpickling of the cache failed
-        try:
-            file = _parse_text(txt, trace=trace)
-        except Exception:
-            conn.close()
-            raise
-
-        pickled_data = pickle.dumps(file)
-
-        # Note that we do an 'INSERT OR REPLACE' because concurrent access
-        # might mean two processes/threads try to insert an entry
-        cursor.execute("BEGIN IMMEDIATE;")
-        cursor.execute(
-            "INSERT OR REPLACE INTO models (txt_hash, pymoca_version, data, last_hit) VALUES (?, ?, ?, ?)",
-            (txt_hash, pymoca_version, pickled_data, _microseconds_since_epoch()),
-        )
-        conn.commit()
-
-    conn.close()
-
-    return file
+    _initialized_dbs.add(path)
+    return _CacheDb(conn)
 
 
 def parse_file(file_path: str | Path, trace: bool = False) -> ast.Tree:

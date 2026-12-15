@@ -4,11 +4,14 @@ Tests for the parser's SQLite caching layer.
 """
 
 import contextlib
+import contextvars
 import enum
 import logging
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pymoca
 from pymoca import parser
@@ -399,6 +402,215 @@ def test_corrupt_cache_file_undeletable(caplog, monkeypatch):
         assert any("Model cache database is corrupt" in r.message for r in caplog.records)
         assert any("parsing without cache" in r.message for r in caplog.records)
         assert full_db_path.read_text() == corrupt_content
+
+
+@pytest.fixture
+def cache_db(tmp_path):
+    with modify_version(WorkDirState.CLEAN):
+        yield tmp_path / DEFAULT_MODEL_CACHE_DB
+
+
+def _cached_count(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
+
+
+def test_text_cache_scope(cache_db):
+    other = cache_db.parent / "other"
+    with parser.text_cache(model_cache_folder=str(cache_db.parent)):
+        parser.parse("model A end A;")
+        parser.parse_text("model B end B;", model_cache_folder=other)
+        with parser.text_cache(bypass_cache=True):
+            parser.parse("model C end C;")
+            parser.parse("model D end D;", bypass_cache=False)
+        parser.parse("model E end E;")
+
+    assert _cached_count(cache_db) == 3
+    assert _cached_count(other / DEFAULT_MODEL_CACHE_DB) == 1
+
+
+@pytest.fixture
+def connections(monkeypatch):
+    opened = []
+    connect = sqlite3.connect
+
+    def track(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    return opened
+
+
+def test_text_cache_lifetime(cache_db, connections, monkeypatch):
+    monkeypatch.chdir(cache_db.parent)
+    with pytest.raises(parser.ModelicaSyntaxError):
+        with parser.text_cache(model_cache_folder="."):
+            parser.parse("model A end A;")
+            with parser.text_cache(model_cache_folder=cache_db.parent):
+                parser.parse("model B end B;")
+            parser.parse("model C end C;")
+            parser.parse("model D")
+
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+
+    parser.parse("model E end E;", model_cache_folder=cache_db.parent)
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[1].execute("SELECT 1")
+    assert _cached_count(cache_db) == 4
+
+
+def test_compiler_parse_all_shares_connection(cache_db, connections, monkeypatch):
+    import pymoca.compiler
+
+    monkeypatch.setattr(parser, "_get_default_cache_path", lambda: cache_db.parent)
+    for name in "ABC":
+        (cache_db.parent / f"{name}.mo").write_text(f"model {name} end {name};")
+
+    parse_file = pymoca.compiler.parse_file
+
+    def unsupported_c(path):
+        if path.name == "C.mo":
+            raise NotImplementedError("unsupported")
+        return parse_file(path)
+
+    monkeypatch.setattr(pymoca.compiler, "parse_file", unsupported_c)
+    files, errors = pymoca.compiler.parse_all([cache_db.parent])
+
+    assert len(files) == 3 and not errors
+    assert len(connections) == 1
+    assert _cached_count(cache_db) == 2
+
+
+def test_text_cache_batches_writes(cache_db, connections):
+    txt = "model A end A;"
+    parser.parse(txt, model_cache_folder=cache_db.parent)
+    statements = []
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse(txt, always_update_last_hit=True)
+        connections[-1].set_trace_callback(statements.append)
+        with patch.object(parser, "_parse_text", wraps=parser._parse_text) as parse:
+            first = parser.parse("model B end B;")
+            first.classes["B"].name = "changed"
+            assert parser.parse("model B end B;").classes["B"].name == "B"
+            parse.assert_called_once()
+        parser.parse("model C end C;")
+        assert _cached_count(cache_db) == 1
+
+    assert _cached_count(cache_db) == 3
+    assert sum(sql.startswith("BEGIN") for sql in statements) == 1
+    assert sum(sql.startswith("COMMIT") for sql in statements) == 1
+    assert any(sql.startswith("UPDATE models") for sql in statements)
+
+
+def test_text_cache_flushes_large_batches(cache_db, monkeypatch):
+    monkeypatch.setattr(parser, "_MAX_PENDING_BYTES", 0)
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        assert _cached_count(cache_db) == 1
+        parser.parse("model B end B;")
+    assert _cached_count(cache_db) == 2
+
+
+def test_text_cache_warm_hits_are_read_only(cache_db, connections):
+    txt = "model A end A;"
+    parser.parse(txt, model_cache_folder=cache_db.parent)
+    statements = []
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse(txt)
+        connections[-1].set_trace_callback(statements.append)
+        parser.parse(txt)
+    assert statements and all(sql.startswith("SELECT") for sql in statements)
+
+
+def test_text_cache_locked_on_exit(cache_db, connections, caplog):
+    with contextlib.closing(sqlite3.connect(cache_db)) as blocker:
+        with parser.text_cache(model_cache_folder=cache_db.parent):
+            tree = parser.parse("model M end M;")
+            connections[-1].execute("PRAGMA busy_timeout = 1")
+            blocker.execute("BEGIN IMMEDIATE")
+
+    assert "M" in tree.classes
+    assert "locked" in caplog.text
+    assert _cached_count(cache_db) == 0
+
+
+def test_standalone_write_error_propagates(cache_db):
+    parser.parse("model A end A;", model_cache_folder=cache_db.parent)
+    with contextlib.closing(sqlite3.connect(cache_db)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        conn = sqlite3.connect(cache_db, isolation_level=None, timeout=0)
+        with patch.object(sqlite3, "connect", return_value=conn):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                parser.parse("model B end B;", model_cache_folder=cache_db.parent)
+
+
+def test_text_cache_failed_setup_retries_next_block(cache_db, connections):
+    error = sqlite3.OperationalError("database is locked")
+    with patch.object(parser, "_initialize_cache_db", side_effect=error):
+        with parser.text_cache(model_cache_folder=cache_db.parent):
+            assert "A" in parser.parse("model A end A;").classes
+            assert "B" in parser.parse("model B end B;").classes
+        assert len(connections) == 1
+
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model C end C;")
+    assert _cached_count(cache_db) == 1
+
+
+def test_text_cache_write_error(cache_db, connections, caplog):
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        connections[-1].execute("PRAGMA query_only = ON")
+        parser.parse("model B end B;", cache_db="other.db")
+
+    assert "readonly" in caplog.text
+    assert "locked" not in caplog.text
+    assert _cached_count(cache_db) == 0
+    assert _cached_count(cache_db.with_name("other.db")) == 1
+
+
+def test_text_cache_copied_context(cache_db):
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(ctx.run, parser.parse, "model B end B;").result()
+        assert _cached_count(cache_db) == 1
+
+    ctx.run(parser.parse, "model C end C;")
+    assert _cached_count(cache_db) == 3
+
+
+@pytest.mark.parametrize("from_tree", [False, True])
+def test_casadi_text_cache_options(cache_db, connections, from_tree):
+    from pymoca.backends.casadi.api import generate_model, transfer_model
+
+    models = cache_db.parent / "models"
+    libs = cache_db.parent / "libs"
+    models.mkdir()
+    (libs / "Lib").mkdir(parents=True)
+    (models / "A.mo").write_text("model A Real x; equation der(x) = -Lib.k * x; end A;")
+    (libs / "Lib" / "package.mo").write_text("package Lib constant Real k = 2; end Lib;")
+
+    def compile_model(**options):
+        if from_tree:
+            tree = parser.modelicapath_to_tree([str(libs)])
+            tree.extend(parser.parse((models / "A.mo").read_text(), bypass_cache=True))
+            return generate_model(tree, "A", options)
+        return transfer_model(str(models), "A", dict(options, modelicapath=str(libs)))
+
+    compile_model(text_cache=False)
+    with parser.text_cache(bypass_cache=True):
+        compile_model()
+    assert not connections
+
+    compile_model(text_cache_folder=cache_db.parent)
+    assert len(connections) == 1
+    assert _cached_count(cache_db) == (1 if from_tree else 2)
 
 
 if __name__ == "__main__":
