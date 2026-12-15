@@ -401,6 +401,72 @@ def test_corrupt_cache_file_undeletable(caplog, monkeypatch):
         assert full_db_path.read_text() == corrupt_content
 
 
+@pytest.fixture
+def cache_db(tmp_path):
+    with modify_version(WorkDirState.CLEAN):
+        yield tmp_path / DEFAULT_MODEL_CACHE_DB
+
+
+def _cached_count(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
+
+
+def test_text_cache_scope(cache_db):
+    other = cache_db.parent / "other"
+    with parser.text_cache(model_cache_folder=str(cache_db.parent)):
+        parser.parse("model A end A;")
+        parser.parse_text("model B end B;", model_cache_folder=other)
+        with parser.text_cache(bypass_cache=True):
+            parser.parse("model C end C;")
+            parser.parse("model D end D;", bypass_cache=False)
+        parser.parse("model E end E;")
+
+    assert _cached_count(cache_db) == 3
+    assert _cached_count(other / DEFAULT_MODEL_CACHE_DB) == 1
+
+
+@pytest.fixture
+def connections(monkeypatch):
+    opened = []
+    connect = sqlite3.connect
+
+    def track(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    return opened
+
+
+@pytest.mark.parametrize("from_tree", [False, True])
+def test_casadi_text_cache_options(cache_db, connections, from_tree):
+    from pymoca.backends.casadi.api import generate_model, transfer_model
+
+    models = cache_db.parent / "models"
+    libs = cache_db.parent / "libs"
+    models.mkdir()
+    (libs / "Lib").mkdir(parents=True)
+    (models / "A.mo").write_text("model A Real x; equation der(x) = -Lib.k * x; end A;")
+    (libs / "Lib" / "package.mo").write_text("package Lib constant Real k = 2; end Lib;")
+
+    def compile_model(**options):
+        if from_tree:
+            tree = parser.modelicapath_to_tree([str(libs)])
+            tree.extend(parser.parse((models / "A.mo").read_text(), bypass_cache=True))
+            return generate_model(tree, "A", options)
+        return transfer_model(str(models), "A", dict(options, modelicapath=str(libs)))
+
+    compile_model(text_cache=False)
+    with parser.text_cache(bypass_cache=True):
+        compile_model()
+    assert not connections
+
+    compile_model(text_cache_folder=cache_db.parent)
+    assert _cached_count(cache_db) == (1 if from_tree else 2)
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 

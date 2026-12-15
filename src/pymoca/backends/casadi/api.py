@@ -6,7 +6,7 @@ import os
 import pickle
 import uuid
 from enum import IntEnum
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import casadi as ca
 
@@ -100,17 +100,25 @@ class InvalidCacheError(Exception):
     pass
 
 
-def _compile_model(model_folder: str, model_name: str, compiler_options: Dict[str, str]):
-    # Importing the antlr4 (generated modules) is rather slow. Avoid for this
-    # ~100 ms startup overhead for cached models by importing only when
-    # compiling.
+def _text_cache(options: Optional[Dict[str, Any]]):
+    # Only explicit options override an enclosing parser.text_cache block.
     from pymoca import parser
 
-    # Build the MODELICAPATH roots tree first and then extend parsed files
-    # into that tree so top-level names shadow the ones from MODELICAPATH.
+    options = options or {}
+    enabled = options.get("text_cache")
+    return parser.text_cache(
+        model_cache_folder=options.get("text_cache_folder"),
+        bypass_cache=None if enabled is None else not enabled,
+    )
+
+
+def _compile_model(model_folder: str, model_name: str, compiler_options: Dict[str, Any]):
+    # Importing antlr4 is slow (~100 ms), so only import it when compiling.
+    from pymoca import parser
+
+    # Explicit model files shadow MODELICAPATH roots.
     tree = parser.modelicapath_to_tree(compiler_options["modelicapath"], use_env=True)
 
-    # Load folders
     for folder in [model_folder] + compiler_options["library_folders"]:
         for root, _dir, files in os.walk(folder, followlinks=True):
             for item in fnmatch.filter(files, "*.mo"):
@@ -124,11 +132,11 @@ def _compile_model(model_folder: str, model_name: str, compiler_options: Dict[st
                         continue
                     tree.extend(parsed)
 
-    return generate_model(tree, model_name, compiler_options)
+    return _generate_model(tree, model_name, compiler_options)
 
 
 def generate_model(
-    tree, model_name: str, compiler_options: Optional[Dict[str, str]] = None
+    tree, model_name: str, compiler_options: Optional[Dict[str, Any]] = None
 ) -> Model:
     """
     Generates a CasADi model from an already-parsed/merged AST tree.
@@ -137,10 +145,14 @@ def generate_model(
     :param model_name: Name of the model.
     :param compiler_options: Dictionary of compiler options.
     """
-    compiler_options = _merge_default_options(compiler_options)
+    options = _merge_default_options(compiler_options)
+    # Generation may load additional classes from MODELICAPATH.
+    with _text_cache(compiler_options):
+        return _generate_model(tree, model_name, options)
 
+
+def _generate_model(tree, model_name: str, compiler_options: Dict[str, Any]) -> Model:
     logger.info("Generating CasADi model")
-
     model = generator.generate(tree, model_name, compiler_options)
     if compiler_options["check_balanced"]:
         model.check_balanced()
@@ -205,6 +217,12 @@ def _codegen_model(model_folder: str, f: ca.Function, library_name: str):
     return library
 
 
+def _compiled_options(options):
+    # Source paths are checked by mtime. Parser cache settings do not affect the model.
+    excluded = {"library_folders", "modelicapath", "text_cache", "text_cache_folder"}
+    return {key: value for key, value in options.items() if key not in excluded}
+
+
 def save_model(
     model_folder: str, model_name: str, model: Model, compiler_options: Dict[str, str]
 ) -> None:
@@ -245,7 +263,7 @@ def save_model(
 
     db["library_os"] = os.name
 
-    db["options"] = compiler_options
+    db["options"] = _compiled_options(compiler_options)
 
     # Describe variables per category
     for key in ["states", "der_states", "alg_states", "inputs", "parameters", "constants"]:
@@ -335,7 +353,7 @@ def load_model(model_folder: str, model_name: str, compiler_options: Dict[str, s
     db_file = os.path.join(model_folder, model_name + ".pymoca_cache")
 
     if compiler_options["mtime_check"]:
-        # Delayed import to avoid top-level slowness (see _compile_model).
+        # Avoid importing ANTLR on a cache hit with mtime checks disabled.
         from pymoca import parser
 
         modelicapath_dirs = parser.resolve_modelicapath(compiler_options["modelicapath"])
@@ -364,13 +382,7 @@ def load_model(model_folder: str, model_name: str, compiler_options: Dict[str, s
         if db["version"] != __version__:
             raise InvalidCacheError("Cache generated for a different version of pymoca")
 
-        # Ignore library folders and MODELICAPATH roots: the mtime check already
-        # covers them, and their paths would impede cache portability.
-        exclude_options = ["library_folders", "modelicapath"]
-        old_opts = {k: v for k, v in db["options"].items() if k not in exclude_options}
-        new_opts = {k: v for k, v in compiler_options.items() if k not in exclude_options}
-
-        if old_opts != new_opts:
+        if _compiled_options(db["options"]) != _compiled_options(compiler_options):
             raise InvalidCacheError("Cache generated for different compiler options")
 
         # Pickles are platform independent, but dynamic libraries are not
@@ -520,34 +532,37 @@ def load_model(model_folder: str, model_name: str, compiler_options: Dict[str, s
 
 
 def transfer_model(model_folder: str, model_name: str, compiler_options=None):
-    compiler_options = _merge_default_options(compiler_options)
+    """Compile a Modelica model or load its compiled CasADi cache.
 
-    cache = compiler_options["cache"]
-    codegen = compiler_options["codegen"]
+    Set text_cache=False to skip the parser cache or text_cache_folder to move it.
+    These options apply to library files and lazy MODELICAPATH loads. When omitted,
+    the settings of an enclosing parser.text_cache() block apply.
+    """
+    options = _merge_default_options(compiler_options)
+    cache = options["cache"]
+    codegen = options["codegen"]
 
     # Compilation takes precedence over caching, and disables it
     if cache and codegen:
         logger.warning(
             "Both 'cache' and 'codegen' specified. Code generation will take precedence."
         )
-        cache = compiler_options["cache"] = False
+        cache = options["cache"] = False
 
     if cache or codegen:
-        # Until CasADi supports pickling MXFunctions, caching implies
-        # expanding to SX. We only raise a warning when we have to (re)compile
-        # the model though.
-        raise_expand_warning = False
-        if cache and not compiler_options["expand_mx"]:
-            compiler_options["expand_mx"] = True
-            raise_expand_warning = True
+        # CasADi cannot pickle MX functions, so caching implies expanding to SX.
+        implicit_expand = cache and not options["expand_mx"]
+        if implicit_expand:
+            options["expand_mx"] = True
 
         try:
-            return load_model(model_folder, model_name, compiler_options)
+            return load_model(model_folder, model_name, options)
         except (FileNotFoundError, InvalidCacheError):
-            if raise_expand_warning:
+            if implicit_expand:
                 logger.warning("Caching implies expanding to SX. Setting 'expand_mx' to True.")
-            model = _compile_model(model_folder, model_name, compiler_options)
-            save_model(model_folder, model_name, model, compiler_options)
-            return model
-    else:
-        return _compile_model(model_folder, model_name, compiler_options)
+
+    with _text_cache(compiler_options):
+        model = _compile_model(model_folder, model_name, options)
+    if cache or codegen:
+        save_model(model_folder, model_name, model, options)
+    return model

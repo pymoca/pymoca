@@ -5,6 +5,7 @@ Modelica parse Tree to AST tree.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import logging
@@ -16,7 +17,9 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast as _cast
@@ -1573,8 +1576,36 @@ def _initialize_cache_db(conn: sqlite3.Connection, cache_expiration_days: int) -
     conn.commit()
 
 
-# Tracks which database files have already been initialised in this process.
 _initialized_dbs: set[Path] = set()
+
+
+@dataclass(frozen=True)
+class _TextCacheSettings:
+    folder: Path | None = None
+    bypass: bool = False
+
+
+# Frozen, so one shared default instance is safe
+_DEFAULT_TEXT_CACHE_SETTINGS = _TextCacheSettings()
+_text_cache_settings = ContextVar("text_cache_settings", default=_DEFAULT_TEXT_CACHE_SETTINGS)
+
+
+@contextlib.contextmanager
+def text_cache(
+    *, model_cache_folder: str | os.PathLike | None = None, bypass_cache: bool | None = None
+) -> Iterator[None]:
+    """Share a text cache across parses, including lazy MODELICAPATH loads.
+
+    Nested blocks inherit omitted settings. Explicit parse arguments take precedence.
+    """
+    outer = _text_cache_settings.get()
+    folder = outer.folder if model_cache_folder is None else Path(model_cache_folder)
+    bypass = outer.bypass if bypass_cache is None else bypass_cache
+    token = _text_cache_settings.set(_TextCacheSettings(folder, bypass))
+    try:
+        yield
+    finally:
+        _text_cache_settings.reset(token)
 
 
 def _calculate_txt_hash(txt: str):
@@ -1611,41 +1642,29 @@ def parse(
     cache_db: str = DEFAULT_MODEL_CACHE_DB,
     cache_expiration_days: int = 30,
     always_update_last_hit: bool = False,
-    bypass_cache: bool = False,
+    bypass_cache: bool | None = None,
 ) -> ast.Tree:
-    """
-    Parse the Modelica code given in text and return the Abstract Syntax Tree (AST).
-
-    This function uses a cache to avoid re-parsing the same text multiple times. The
-    cache is stored in a SQLite database file. The cache entries are pruned based on
-    their last access time. If an entry has not been accessed for a certain number of
-    days (defined by cache_expiration_days), it is removed from the cache.
+    """Parse Modelica source into an AST, using the SQLite text cache.
 
     Args:
         txt (str): The Modelica code to parse.
-        trace (bool, optional): If True, the parser will print debug information. Default
-            is False
-        model_cache_folder (Path, optional): The folder where the cache database is
-            stored. If not provided, a default location based on the operating system is
-            used.
-        cache_db (str, optional): The name of the cache database file. Default is
-            DEFAULT_MODEL_CACHE_DB.
-        cache_expiration_days (int, optional): The number of days after which a cache
-            entry is considered expired and is pruned. Defaultis 30.
-        always_update_last_hit (bool, optional): If True, the last access time of a
-            cache entry is always updated when it is accessed. If False, the last access
-            time is only updated if it is more than a day old. Default is False.
-        bypass_cache (bool, optional): If True, the cache is bypassed and the parsing is
-            performed directly. Default is False.
+        trace (bool, optional): Print parser debug information.
+        model_cache_folder (Path, optional): Folder of the cache database. Defaults
+            to the enclosing text_cache() setting, then to the platform cache folder.
+        cache_db (str, optional): File name of the cache database.
+        cache_expiration_days (int, optional): Entries not hit for this many days
+            are pruned.
+        always_update_last_hit (bool, optional): Refresh the hit time on every hit
+            instead of at most once a day.
+        bypass_cache (bool, optional): Parse without the cache. Defaults to the
+            enclosing text_cache() setting, then to False.
 
     Returns:
         ast.Tree: The AST of the parsed Modelica code
 
     Raises:
         ModelicaSyntaxError: If there is a syntax error in the Modelica code.
-        FileNotFoundError: If the specified cache folder does not exist.
-        OSError: If there is an error creating the cache folder.
-
+        OSError: If the cache folder cannot be created.
     """
     modelica_file = parse_text(
         txt,
@@ -1666,24 +1685,20 @@ def parse_text(
     cache_db: str = DEFAULT_MODEL_CACHE_DB,
     cache_expiration_days: int = 30,
     always_update_last_hit: bool = False,
-    bypass_cache: bool = False,
+    bypass_cache: bool | None = None,
 ) -> ModelicaFile:
     """Parse the Modelica code given in text and return the parsed ModelicaFile."""
+    settings = _text_cache_settings.get()
+    if bypass_cache is None:
+        bypass_cache = settings.bypass
     if bypass_cache:
         return _parse_text(txt, trace=trace)
-
     pymoca_version = pymoca.__version__
-
-    # Do not use caching if we have a dirty work tree, as the source
-    # code can't be uniquely identified.
     if pymoca_version.endswith(".dirty"):
         logger.debug("Bypassing cache because working directory is dirty")
         return _parse_text(txt, trace=trace)
 
-    if model_cache_folder is not None:
-        db_folder = model_cache_folder
-    else:
-        db_folder = _get_default_cache_path()
+    db_folder = model_cache_folder or settings.folder or _get_default_cache_path()
     db_folder.mkdir(parents=True, exist_ok=True)
 
     full_db_path = db_folder / cache_db
