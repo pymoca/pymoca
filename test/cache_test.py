@@ -4,11 +4,14 @@ Tests for the parser's SQLite caching layer.
 """
 
 import contextlib
+import contextvars
 import enum
 import logging
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pymoca
 from pymoca import parser
@@ -440,6 +443,73 @@ def connections(monkeypatch):
     return opened
 
 
+def test_text_cache_lifetime(cache_db, connections, monkeypatch):
+    monkeypatch.chdir(cache_db.parent)
+    with pytest.raises(parser.ModelicaSyntaxError):
+        with parser.text_cache(model_cache_folder="."):
+            parser.parse("model A end A;")
+            with parser.text_cache(model_cache_folder=cache_db.parent):
+                parser.parse("model B end B;")
+            parser.parse("model C end C;")
+            parser.parse("model D")
+
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+
+    parser.parse("model E end E;", model_cache_folder=cache_db.parent)
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[1].execute("SELECT 1")
+    assert _cached_count(cache_db) == 4
+
+
+def test_compiler_parse_all_shares_connection(cache_db, connections, monkeypatch):
+    import pymoca.compiler
+
+    monkeypatch.setattr(parser, "_get_default_cache_path", lambda: cache_db.parent)
+    for name in "ABC":
+        (cache_db.parent / f"{name}.mo").write_text(f"model {name} end {name};")
+
+    parse_file = pymoca.compiler.parse_file
+
+    def unsupported_c(path):
+        if path.name == "C.mo":
+            raise NotImplementedError("unsupported")
+        return parse_file(path)
+
+    monkeypatch.setattr(pymoca.compiler, "parse_file", unsupported_c)
+    files, errors = pymoca.compiler.parse_all([cache_db.parent])
+
+    assert len(files) == 3 and not errors
+    assert len(connections) == 1
+    assert _cached_count(cache_db) == 2
+
+
+def test_text_cache_failed_setup_retries_next_block(cache_db, connections):
+    error = sqlite3.OperationalError("database is locked")
+    with patch.object(parser, "_initialize_cache_db", side_effect=error):
+        with parser.text_cache(model_cache_folder=cache_db.parent):
+            assert "A" in parser.parse("model A end A;").classes
+            assert "B" in parser.parse("model B end B;").classes
+        assert len(connections) == 1
+
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model C end C;")
+    assert _cached_count(cache_db) == 1
+
+
+def test_text_cache_copied_context(cache_db):
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(ctx.run, parser.parse, "model B end B;").result()
+        assert _cached_count(cache_db) == 2
+
+    ctx.run(parser.parse, "model C end C;")
+    assert _cached_count(cache_db) == 3
+
+
 @pytest.mark.parametrize("from_tree", [False, True])
 def test_casadi_text_cache_options(cache_db, connections, from_tree):
     from pymoca.backends.casadi.api import generate_model, transfer_model
@@ -464,6 +534,7 @@ def test_casadi_text_cache_options(cache_db, connections, from_tree):
     assert not connections
 
     compile_model(text_cache_folder=cache_db.parent)
+    assert len(connections) == 1
     assert _cached_count(cache_db) == (1 if from_tree else 2)
 
 
