@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from threading import get_ident
@@ -1578,14 +1578,25 @@ def _initialize_cache_db(conn: sqlite3.Connection, cache_expiration_days: int) -
 
 
 _initialized_dbs: set[Path] = set()
+_CacheKey = tuple[str, str]
+# Pending cache entries are written early beyond this size.
+_MAX_PENDING_BYTES = 64 * 2**20
 
 
 @dataclass
 class _CacheDb:
     conn: sqlite3.Connection
+    inserts: dict[_CacheKey, bytes] = field(default_factory=dict)
+    hits: set[_CacheKey] = field(default_factory=set)
+    pending_bytes: int = 0
 
     def parse(self, txt: str, trace: bool, always_update_last_hit: bool) -> ModelicaFile:
         key = (_calculate_txt_hash(txt), pymoca.__version__)
+        if key in self.inserts:
+            # Callers can mutate the tree, so each parse needs its own copy.
+            return pickle.loads(self.inserts[key])
+
+        # Plain read: BEGIN IMMEDIATE would serialize parallel workers on every hit.
         row = self.conn.execute(
             "SELECT last_hit, data FROM models WHERE txt_hash=? AND pymoca_version=?", key
         ).fetchone()
@@ -1600,21 +1611,41 @@ class _CacheDb:
                 logger.debug("Model with hash '%s' (%s) found in cache", *key)
                 yesterday = _microseconds_since_epoch(timedelta(days=-1))
                 if always_update_last_hit or last_hit < yesterday:
-                    self.conn.execute(
-                        "UPDATE models SET last_hit = max(last_hit + 1, ?) "
-                        "WHERE txt_hash = ? AND pymoca_version = ?",
-                        (_microseconds_since_epoch(), *key),
-                    )
+                    self.hits.add(key)
                 return file
 
         logger.debug("Model with hash '%s' (%s) not in cache", *key)
         file = _parse_text(txt, trace=trace)
-        self.conn.execute(
-            "INSERT OR REPLACE INTO models (txt_hash, pymoca_version, data, last_hit) "
-            "VALUES (?, ?, ?, ?)",
-            (*key, pickle.dumps(file), _microseconds_since_epoch()),
-        )
+        data = pickle.dumps(file)
+        self.inserts[key] = data
+        self.pending_bytes += len(data)
         return file
+
+    def flush(self) -> None:
+        if not self.inserts and not self.hits:
+            return
+
+        # Acquire the writer lock only after parsing.
+        try:
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                now = _microseconds_since_epoch()
+                # last_hit + 1: the Windows clock is coarse.
+                self.conn.executemany(
+                    "UPDATE models SET last_hit = max(last_hit + 1, ?) "
+                    "WHERE txt_hash = ? AND pymoca_version = ?",
+                    ((now, *key) for key in self.hits),
+                )
+                # OR REPLACE: another process may have stored the entry.
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO models (txt_hash, pymoca_version, data, last_hit) "
+                    "VALUES (?, ?, ?, ?)",
+                    ((*key, data, now) for key, data in self.inserts.items()),
+                )
+        finally:
+            self.inserts.clear()
+            self.hits.clear()
+            self.pending_bytes = 0
 
 
 class _CacheBatch:
@@ -1630,10 +1661,20 @@ class _CacheBatch:
             self.databases[path] = _open_cache_db(path, expiration_days)
         return self.databases[path]
 
+    def flush(self, path: Path, db: _CacheDb) -> None:
+        try:
+            db.flush()
+        except sqlite3.DatabaseError as exc:
+            logger.warning("Could not write model cache %s: %s", path, exc)
+
     def close(self) -> None:
         self.owner = None
-        for db in self.databases.values():
-            if db is not None:
+        for path, db in self.databases.items():
+            if db is None:
+                continue
+            try:
+                self.flush(path, db)
+            finally:
                 db.conn.close()
         self.databases.clear()
 
@@ -1663,7 +1704,7 @@ def text_cache(
     """Share a text cache across parses, including lazy MODELICAPATH loads.
 
     Nested blocks inherit omitted settings. Explicit parse arguments take precedence.
-    The outermost block closes each database on exit.
+    The outermost block writes successful parses once per database, even on error.
     """
     outer = _text_cache_settings.get()
     folder = outer.folder if model_cache_folder is None else Path(model_cache_folder)
@@ -1779,10 +1820,15 @@ def parse_text(
     if db is None:
         return _parse_text(txt, trace=trace)
     if batch is not None:
-        return db.parse(txt, trace, always_update_last_hit)
+        file = db.parse(txt, trace, always_update_last_hit)
+        if db.pending_bytes > _MAX_PENDING_BYTES:
+            batch.flush(path, db)
+        return file
 
     with contextlib.closing(db.conn):
-        return db.parse(txt, trace, always_update_last_hit)
+        file = db.parse(txt, trace, always_update_last_hit)
+        db.flush()
+        return file
 
 
 def _open_cache_db(path: Path, cache_expiration_days: int) -> _CacheDb | None:

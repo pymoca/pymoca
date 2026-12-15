@@ -485,6 +485,69 @@ def test_compiler_parse_all_shares_connection(cache_db, connections, monkeypatch
     assert _cached_count(cache_db) == 2
 
 
+def test_text_cache_batches_writes(cache_db, connections):
+    txt = "model A end A;"
+    parser.parse(txt, model_cache_folder=cache_db.parent)
+    statements = []
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse(txt, always_update_last_hit=True)
+        connections[-1].set_trace_callback(statements.append)
+        with patch.object(parser, "_parse_text", wraps=parser._parse_text) as parse:
+            first = parser.parse("model B end B;")
+            first.classes["B"].name = "changed"
+            assert parser.parse("model B end B;").classes["B"].name == "B"
+            parse.assert_called_once()
+        parser.parse("model C end C;")
+        assert _cached_count(cache_db) == 1
+
+    assert _cached_count(cache_db) == 3
+    assert sum(sql.startswith("BEGIN") for sql in statements) == 1
+    assert sum(sql.startswith("COMMIT") for sql in statements) == 1
+    assert any(sql.startswith("UPDATE models") for sql in statements)
+
+
+def test_text_cache_flushes_large_batches(cache_db, monkeypatch):
+    monkeypatch.setattr(parser, "_MAX_PENDING_BYTES", 0)
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        assert _cached_count(cache_db) == 1
+        parser.parse("model B end B;")
+    assert _cached_count(cache_db) == 2
+
+
+def test_text_cache_warm_hits_are_read_only(cache_db, connections):
+    txt = "model A end A;"
+    parser.parse(txt, model_cache_folder=cache_db.parent)
+    statements = []
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse(txt)
+        connections[-1].set_trace_callback(statements.append)
+        parser.parse(txt)
+    assert statements and all(sql.startswith("SELECT") for sql in statements)
+
+
+def test_text_cache_locked_on_exit(cache_db, connections, caplog):
+    with contextlib.closing(sqlite3.connect(cache_db)) as blocker:
+        with parser.text_cache(model_cache_folder=cache_db.parent):
+            tree = parser.parse("model M end M;")
+            connections[-1].execute("PRAGMA busy_timeout = 1")
+            blocker.execute("BEGIN IMMEDIATE")
+
+    assert "M" in tree.classes
+    assert "locked" in caplog.text
+    assert _cached_count(cache_db) == 0
+
+
+def test_standalone_write_error_propagates(cache_db):
+    parser.parse("model A end A;", model_cache_folder=cache_db.parent)
+    with contextlib.closing(sqlite3.connect(cache_db)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        conn = sqlite3.connect(cache_db, isolation_level=None, timeout=0)
+        with patch.object(sqlite3, "connect", return_value=conn):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                parser.parse("model B end B;", model_cache_folder=cache_db.parent)
+
+
 def test_text_cache_failed_setup_retries_next_block(cache_db, connections):
     error = sqlite3.OperationalError("database is locked")
     with patch.object(parser, "_initialize_cache_db", side_effect=error):
@@ -498,13 +561,25 @@ def test_text_cache_failed_setup_retries_next_block(cache_db, connections):
     assert _cached_count(cache_db) == 1
 
 
+def test_text_cache_write_error(cache_db, connections, caplog):
+    with parser.text_cache(model_cache_folder=cache_db.parent):
+        parser.parse("model A end A;")
+        connections[-1].execute("PRAGMA query_only = ON")
+        parser.parse("model B end B;", cache_db="other.db")
+
+    assert "readonly" in caplog.text
+    assert "locked" not in caplog.text
+    assert _cached_count(cache_db) == 0
+    assert _cached_count(cache_db.with_name("other.db")) == 1
+
+
 def test_text_cache_copied_context(cache_db):
     with parser.text_cache(model_cache_folder=cache_db.parent):
         parser.parse("model A end A;")
         ctx = contextvars.copy_context()
         with ThreadPoolExecutor(1) as pool:
             pool.submit(ctx.run, parser.parse, "model B end B;").result()
-        assert _cached_count(cache_db) == 2
+        assert _cached_count(cache_db) == 1
 
     ctx.run(parser.parse, "model C end C;")
     assert _cached_count(cache_db) == 3
