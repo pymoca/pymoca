@@ -14,7 +14,7 @@ import math
 import operator
 import sys
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast, overload
 
 import numpy as np
@@ -56,6 +56,8 @@ class FlatteningContext:
     flat_class: InstanceClass
     guard: RecursionGuard
     opts: LookupOptions
+    # Fully instantiated unnamed extends scopes, by their partial instance
+    full_extends: dict[InstanceClass, InstanceClass] = field(default_factory=dict)
     name_flat_class: InstanceClass | None = None
     prefix: str | None = None
     iteration_variables: frozenset[str] = frozenset()
@@ -435,28 +437,18 @@ def _resolve_modification_attribute(
                 value = const_val.value
     elif isinstance(value, (ast.Array, ast.Expression, ast.ForArray)):
         # Discover function calls so the function flattening pass emits them.
-        func_resolver = _FunctionCallResolver(mod_scope, ctx.flat_class.functions)
-        walker = TreeWalker()
-        walker.walk(func_resolver, value)
+        value = copy.deepcopy(value)
+        TreeWalker().walk(_FunctionCallResolver(mod_scope, ctx.flat_class.functions), value)
     expr_scope = arg.scope if isinstance(arg.scope, InstanceClass) else symbol.parent_instance
     expr_flat_class = symbol.parent_instance
     if (
-        isinstance(value, ast.Array)
+        isinstance(value, (ast.Array, ast.ForArray))
         and isinstance(expr_scope, InstanceClass)
         and isinstance(expr_flat_class, InstanceClass)
     ):
         # Elements resolve in the scope where the modification appears (MLS 7.2.4).
         expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = copy.deepcopy(value)
-        _rewrite_operand_list(value.values, expr_scope, expr_ctx)
-    elif (
-        isinstance(value, ast.ForArray)
-        and isinstance(expr_scope, InstanceClass)
-        and isinstance(expr_flat_class, InstanceClass)
-    ):
-        # Resolve names in the scope of the modification
-        expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = _rewrite_operand(copy.deepcopy(value), expr_scope, expr_ctx)
+        value = _rewrite_operand(value, expr_scope, expr_ctx)
     if isinstance(value, ast.Expression):
         if isinstance(expr_scope, InstanceClass) and isinstance(expr_flat_class, InstanceClass):
             expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
@@ -1415,18 +1407,23 @@ def _resolve_name(
             )
 
     # Step C: Fully instantiate the scope class if needed.
-    # Unnamed extends (name='') must NOT be cached to avoid collision when a class
-    # has multiple unnamed extends — two different extends would share the same key.
+    # Unnamed extends (name='') must NOT be cached in their parent to avoid collision when
+    # a class has multiple unnamed extends, so they are memoized per flatten instead.
     # Named scopes are cached (update_parent_instance=True) for performance.
     if scope.instantiation_state < InstantiationState.FULL:
-        scope = _instantiate_class(
-            scope,
-            ast.ClassModification(),
-            scope.parent_instance,  # type: ignore[arg-type]
-            guard=ctx.guard,
-            opts=ctx.opts,
-            update_parent_instance=bool(scope.name),
-        )
+        full = ctx.full_extends.get(scope)
+        if full is None:
+            full = _instantiate_class(
+                scope,
+                ast.ClassModification(),
+                scope.parent_instance,  # type: ignore[arg-type]
+                guard=ctx.guard,
+                opts=ctx.opts,
+                update_parent_instance=bool(scope.name),
+            )
+            if not scope.name:
+                ctx.full_extends[scope] = full
+        scope = full
 
     found = _find_name(
         scope,

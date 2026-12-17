@@ -34,6 +34,9 @@ class InstanceElement:
     efficiency and speed.
     """
 
+    # Rarely set, so class defaults keep instance dicts small
+    redeclared_by: ast.ClassModificationArgument | None = None
+
     def __init__(
         self,
         ast_ref: ast.Class | ast.Symbol | None = None,

@@ -1284,6 +1284,188 @@ def test_redeclare_inherits_modification():
     assert "mac.port.flag" in flat.symbols
 
 
+@pytest.mark.parametrize(
+    "component, k, j",
+    [
+        ("Wrap w(redeclare model Pipe = Fast);", 3, 50),
+        ("Wrap2 w;", 3, 10),
+        ("Wrap2 w(redeclare model Pipe = Slow);", 3, 20),
+        ("Wrap w(redeclare model Pipe = Fast(k = 20));", 20, 50),
+        ("Wrap w(redeclare model Pipe = Fast, Pipe(j = 6));", 3, 6),
+        ("WrapU2 w(redeclare model Pipe = Fast);", 2, 50),
+        ("WrapL w(redeclare model Pipe = Fast);", 10, 50),
+        ("WrapI w(redeclare model Pipe = Fast(k = 6));", 2, 50),
+    ],
+    ids=[
+        "redeclared",
+        "default",
+        "two_levels",
+        "outer_modifier",
+        "element_modifier",
+        "own_first",
+        "long_class",
+        "inner_modifier",
+    ],
+)
+def test_nested_redeclare_keeps_declaration_modifiers(component, k, j):
+    """A class passed down as `redeclare model Pipe = Pipe` keeps its declaration's modifiers."""
+    flat = _flatten_inline(
+        f"""
+    package R
+        model Base parameter Real k = 1; parameter Real j = 10; end Base;
+        model Fast extends Base(k = 10, j = 50); end Fast;
+        model Slow extends Base(k = 0.5, j = 20); end Slow;
+        model Use replaceable model Pipe = Base; Pipe p; end Use;
+        model Use2 replaceable model Pipe = Base(k = 2); Pipe p; end Use2;
+        model Wrap
+            replaceable model Pipe = Base(k = 3);
+            Use u(redeclare model Pipe = Pipe);
+        end Wrap;
+        model WrapU2
+            replaceable model Pipe = Base(k = 3);
+            Use2 u(redeclare model Pipe = Pipe);
+        end WrapU2;
+        model WrapL
+            replaceable model Pipe
+                extends Base(k = 3);
+            end Pipe;
+            Use u(redeclare model Pipe = Pipe);
+        end WrapL;
+        model WrapI
+            replaceable model Pipe = Base;
+            Use u(redeclare model Pipe = Pipe(k = 2));
+        end WrapI;
+        model Wrap2
+            replaceable model Pipe = Base;
+            Wrap w(redeclare model Pipe = Pipe);
+        end Wrap2;
+        model M {component} end M;
+    end R;""",
+        "R.M",
+    )
+    prefix = "w.w.u.p." if component.startswith("Wrap2") else "w.u.p."
+    assert flat.symbols[prefix + "k"].value == k
+    assert flat.symbols[prefix + "j"].value == j
+
+
+def test_nested_redeclare_modifier_order():
+    """Outer modifiers override inner ones in a class passed down by redeclare (MLS 7.3.2)."""
+    flat = _flatten_inline(
+        """
+    package O
+        model Base
+            parameter Integer j = 10;
+            parameter Integer i = 100;
+            Real v[i];
+        end Base;
+        model Fast extends Base; end Fast;
+        model Use replaceable model Pipe = Base; Pipe p; end Use;
+        model Wrap
+            replaceable model Pipe = Base(j = 30, i = 300);
+            Use u(redeclare model Pipe = Pipe);
+        end Wrap;
+        model WrapE extends Wrap(Pipe(j = 31, i = 301)); end WrapE;
+        model Wrap2
+            replaceable model Pipe = Base;
+            Wrap w(redeclare model Pipe = Pipe(i = 5));
+        end Wrap2;
+        model Order
+            WrapE a(redeclare model Pipe = Fast(i = 302));
+            Wrap2 b(redeclare model Pipe = Fast(i = 8));
+        end Order;
+    end O;""",
+        "O.Order",
+    )
+    for prefix, j, i in (("a.u.p.", 31, 302), ("b.w.u.p.", 30, 5)):
+        assert flat.symbols[prefix + "j"].value == j
+        assert flat.symbols[prefix + "i"].value == i
+        (dim,) = flat.symbols[prefix + "v"].dimensions[-1]
+        assert isinstance(dim, ast.Primary) and dim.value == i
+
+
+@pytest.mark.parametrize("ht, h", [("HT2", 2), ("HT3", 3)])
+def test_nested_redeclare_keeps_declaration_redeclares(ht, h):
+    """A class passed down as `redeclare model Pipe = Pipe` keeps its declaration's redeclares."""
+    flat = _flatten_inline(
+        f"""
+    package T
+        model HT1 parameter Real h = 1; end HT1;
+        model HT2 parameter Real h = 2; end HT2;
+        model HT3 parameter Real h = 3; end HT3;
+        model BasePipe replaceable model HT = HT1; HT ht; end BasePipe;
+        model Comp replaceable model Pipe = BasePipe; Pipe p; end Comp;
+        model Wrap
+            replaceable model Pipe = BasePipe;
+            Pipe p0;
+            Comp c(redeclare model Pipe = Pipe);
+        end Wrap;
+        model M
+            Wrap w(redeclare model Pipe = BasePipe, Pipe(redeclare model HT = {ht}));
+        end M;
+    end T;""",
+        "T.M",
+    )
+    assert [flat.symbols[n].value for n in ("w.p0.ht.h", "w.c.p.ht.h")] == [h, h]
+
+
+def test_package_redeclared_to_itself_in_extends():
+    """`extends W(redeclare package Medium = Medium)` terminates and keeps the outer redeclare."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer nS = 1; end PM;
+        package Two constant Integer nS = 2; end Two;
+        package Three constant Integer nS = 3; end Three;
+        model Comp replaceable package Medium = PM; Real x[Medium.nS]; end Comp;
+        model W
+            replaceable package Medium = Two;
+            Comp c(redeclare package Medium = Medium);
+        end W;
+        model F extends W(redeclare package Medium = Medium); end F;
+        model M F a; F b(redeclare package Medium = Three); end M;
+    end P;""",
+        "P.M",
+    )
+    assert [flat.symbols[n].dimensions[-1][0].value for n in ("a.c.x", "b.c.x")] == [2, 3]
+
+
+def test_nested_redeclare_function_call_independent_of_earlier_flatten():
+    """A redeclared package's function call in a binding does not depend on earlier flattens."""
+    ast_tree = parser.parse(
+        """
+    package F
+        partial package PM
+            replaceable partial function cp input Real x; output Real y; end cp;
+        end PM;
+        package Air extends PM;
+            redeclare function extends cp algorithm y := 1; end cp;
+        end Air;
+        package Wat extends PM;
+            redeclare function extends cp algorithm y := 2; end cp;
+        end Wat;
+        model Vol
+            replaceable package Medium = PM;
+            parameter Real c = Medium.cp(1.0);
+        end Vol;
+        model Pipe
+            replaceable package Medium = PM;
+            Vol v(redeclare package Medium = Medium);
+            parameter Real c = Medium.cp(1.0);
+        end Pipe;
+        model TopW Pipe p(redeclare package Medium = Wat); end TopW;
+        model TopA
+            Pipe p(redeclare package Medium = Air);
+            Pipe q(redeclare package Medium = Wat);
+        end TopA;
+    end F;"""
+    )
+    tree.flatten_instance(tree.instantiate(ast_tree, "F.TopW"))
+    flat = tree.flatten_instance(tree.instantiate(ast_tree, "F.TopA"))
+    names = ("p.v.c", "p.c", "q.v.c", "q.c")
+    operators = [flat.symbols[n].value.operator for n in names]
+    assert operators == ["F.Air.cp", "F.Air.cp", "F.Wat.cp", "F.Wat.cp"]
+
+
 def test_clock_builtin_type():
     """Clock is a predefined opaque type (MLS 16.2) and must be resolvable as a base type.
 

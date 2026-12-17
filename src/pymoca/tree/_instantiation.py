@@ -135,6 +135,9 @@ def _instantiate_class(
             if orig_class is not new_class:
                 orig_class.instantiation_state = new_class.instantiation_state
             return new_class
+        if new_class.redeclared_by is not None:
+            # Re-instantiating from ast_ref would drop the replacement in extends
+            return new_class
 
     guard.current_instances.add(new_class)
 
@@ -1152,6 +1155,46 @@ def _apply_modifications(
     instance.modification_environment = mod
 
 
+def _own_redeclares(element: InstanceClass | InstanceSymbol) -> list:
+    """Return the redeclare arguments in the modification environment that target element."""
+    return [
+        arg
+        for arg in element.modification_environment.arguments
+        if arg.redeclare
+        and (
+            isinstance(arg.value, ast.ShortClassDefinition)
+            and arg.value.name == element.name
+            or isinstance(arg.value, ast.ComponentClause)
+            and arg.value.symbol_list[0].name == element.name
+        )
+    ]
+
+
+def _short_class_modifiers(element: InstanceClass) -> list[ast.ClassModificationArgument]:
+    """Return the modifiers of element's short class definition, scoped to element."""
+    if not getattr(element.ast_ref, "is_short_class_definition", False):
+        return []
+    assert isinstance(element.ast_ref, ast.Class)
+    args = []
+    for ext in element.ast_ref.extends:
+        if isinstance(ext, ast.ExtendsClause):
+            class_mod = _update_class_modification_scopes(ext, element).class_modification  # type: ignore[union-attr]
+            if class_mod:
+                args.extend(class_mod.arguments)
+    return args
+
+
+def _find_redeclare_class(
+    scope: ast.Class, name: str | ast.ComponentRef, guard: RecursionGuard
+) -> ast.Class | ast.Symbol:
+    """Look up the class named by a redeclare in scope."""
+    # instantiate_in_place=False avoids partial instantiation of the whole package hierarchy
+    found = _find_name(scope, name, guard, LookupOptions(instantiate_in_place=False))
+    if found is None:
+        raise ModelicaSemanticError(f"Redeclare class {name} not found in scope {scope.full_name}")
+    return found
+
+
 def _apply_redeclares(
     element: InstanceClass | InstanceSymbol,
     modification_environment: ast.ClassModification,
@@ -1167,17 +1210,7 @@ def _apply_redeclares(
     :return: True if redeclared."""
 
     # TODO: Reduce the number of if statements and isinstance checks (separate class and symbol)?
-    redeclares = []
-    for arg in element.modification_environment.arguments:
-        if not arg.redeclare:
-            continue
-        if (
-            isinstance(arg.value, ast.ShortClassDefinition)
-            and arg.value.name == element.name
-            or isinstance(arg.value, ast.ComponentClause)
-            and arg.value.symbol_list[0].name == element.name
-        ):
-            redeclares.append(arg)
+    redeclares = _own_redeclares(element)
     if not redeclares:
         return False
 
@@ -1209,19 +1242,32 @@ def _apply_redeclares(
     else:  # ast.ComponentClause
         redeclare_name = redeclare.type
 
-    redeclare_class = _find_name(
-        scope_class,
-        redeclare_name,
-        guard,
-        # Type class lookup: instantiate_in_place=False avoids triggering cascading
-        # partial instantiation of the entire package hierarchy.  The ast_ref fallback
-        # in _find_name covers uninstantiated InstanceClass scopes.
-        LookupOptions(instantiate_in_place=False),
-    )
-
-    if redeclare_class is None:
-        raise ModelicaSemanticError(
-            f"Redeclare class {redeclare_name} not found in scope {scope_class.full_name}"
+    redeclare_class = _find_redeclare_class(scope_class, redeclare_name, guard)
+    element.redeclared_by = apply_redeclare
+    # A class redeclared by an outer modification (`Medium = Medium`) stands for its replacement
+    outer_args: list[ast.ClassModificationArgument] = []
+    seen = {id(element)}
+    while (
+        isinstance(redeclare_class, InstanceClass)
+        and redeclare_class.instantiation_state < InstantiationState.PARTIAL
+        and id(redeclare_class) not in seen
+    ):
+        seen.add(id(redeclare_class))
+        pending = _own_redeclares(redeclare_class)
+        outer = pending[-1] if pending else redeclare_class.redeclared_by
+        if outer is None or not isinstance(outer.value, ast.ShortClassDefinition):
+            break
+        # MLS 7.3.2: the stepped-over declaration's modifiers apply to its replacement
+        env_args = redeclare_class.modification_environment.arguments
+        outer_mod = outer.value.class_modification
+        outer_args = (
+            _short_class_modifiers(redeclare_class)
+            + [arg for arg in env_args if arg not in pending]
+            + (outer_mod.arguments if outer_mod else [])
+            + outer_args
+        )
+        redeclare_class = _find_redeclare_class(
+            outer.scope, outer.value.component, guard  # type: ignore[arg-type]
         )
     if isinstance(redeclare_class, ast.Symbol):
         if_symbol_msg = " type" if isinstance(element, ast.Symbol) else ""
@@ -1250,20 +1296,10 @@ def _apply_redeclares(
     # they have the lowest priority: instance mods and explicit redeclare args (apply_args)
     # both follow and therefore override them (last wins in modification merging).
     # TODO: Implement the constrainedby case
-    orig_ext_mods = []
-    if isinstance(element, InstanceClass) and getattr(
-        element.ast_ref, "is_short_class_definition", False
-    ):
-        assert isinstance(element.ast_ref, ast.Class)
-        for orig_ext in element.ast_ref.extends:
-            if isinstance(orig_ext, ast.ExtendsClause):
-                updated = _update_class_modification_scopes(orig_ext, element)
-                updated_class_mod = updated.class_modification  # type: ignore[union-attr]
-                if updated_class_mod:
-                    orig_ext_mods.extend(updated_class_mod.arguments)
+    orig_ext_mods = _short_class_modifiers(element) if isinstance(element, InstanceClass) else []
 
     modification_environment.arguments = (
-        orig_ext_mods + modification_environment.arguments + apply_args
+        outer_args + orig_ext_mods + modification_environment.arguments + apply_args
     )
 
     # Instantiate as an extends and add to extends list
