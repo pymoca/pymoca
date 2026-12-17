@@ -1041,7 +1041,7 @@ class ASTListener(ModelicaListener):
 
     def exitPrimary_expression_list(self, ctx: ModelicaParser.Primary_expression_listContext):
         rows = [
-            ast.Array(values=[self.ast[x] for x in expr_list.expression()])  # type: ignore[union-attr]
+            ast.Array(values=[self.ast[x] for x in expr_list.expression()], bracket_row=True)  # type: ignore[union-attr]
             for expr_list in ctx.expression_list()  # type: ignore[union-attr]
         ]
         self.ast[ctx] = rows[0] if len(rows) == 1 else ast.Array(values=rows)
