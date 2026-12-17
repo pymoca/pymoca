@@ -869,15 +869,21 @@ def test_redeclared_component_nested_class_constant_not_default(nested, inherite
 
 
 @pytest.mark.parametrize(
-    "redeclares, k, n",
+    "clause, redeclares, k, n",
     [
-        ("redeclare F b", 6, 5),
-        ("redeclare G b", 6, 5),
-        ("redeclare L b", 6, 5),
+        ("constrainedby B", "redeclare F b", 1, 1),
+        ("constrainedby B", "redeclare G b", 20, 2),
+        ("constrainedby B", "redeclare L b", 30, 3),
+        ("", "redeclare F b", 6, 5),
+        ("", "redeclare G b", 6, 5),
+        ("", "redeclare L b", 6, 5),
+        ("constrainedby B", "b(k = 4), redeclare F b", 4, 1),
+        ("constrainedby B", "b(k = 4), redeclare G b(n = 7)", 4, 7),
+        ("constrainedby B", "b(k = 4)", 4, 5),
     ],
 )
-def test_redeclared_component_declaration_modifiers(redeclares, k, n):
-    """Declaration modifiers reach a replacement (MLS 7.3.2)."""
+def test_redeclared_component_declaration_modifiers(clause, redeclares, k, n):
+    """Declaration modifiers reach a replacement only without constrainedby (MLS 7.3.2)."""
     flat = _flatten_inline(
         f"""
     package S
@@ -886,7 +892,7 @@ def test_redeclared_component_declaration_modifiers(redeclares, k, n):
         model F extends B; end F;
         model G extends B(k = 20, n = 2); end G;
         model L parameter Real k = 30; parameter Integer n = 3; Real v[n]; end L;
-        model H replaceable D b(k = 6, n = 5); end H;
+        model H replaceable D b(k = 6, n = 5) {clause}; end H;
         model M H h({redeclares}); end M;
     end S;""",
         "S.M",
@@ -896,10 +902,21 @@ def test_redeclared_component_declaration_modifiers(redeclares, k, n):
     assert flat.symbols["h.b.v"].dimensions[-1][0].value == n
 
 
-def test_redeclared_package_declaration_modifiers():
-    """Package modifiers reach a replacement (MLS 7.3.2)."""
+@pytest.mark.parametrize(
+    "clause, redeclares, size",
+    [
+        ("constrainedby PM", "redeclare package Medium = Three", 3),
+        ("constrainedby PM", "redeclare package Medium = Three(nS = 7)", 7),
+        ("constrainedby PM", "", 5),
+        ("", "redeclare package Medium = Three", 5),
+        ("constrainedby PM(nS = 5)", "redeclare package Medium = Three", 5),
+        ("constrainedby PM(nC = 4)", "redeclare package Medium = Three", 3),
+    ],
+)
+def test_redeclared_package_declaration_modifiers(clause, redeclares, size):
+    """Package modifiers reach a replacement only without constrainedby (MLS 7.3.2)."""
     flat = _flatten_inline(
-        """
+        f"""
     package S
         package PM constant Integer nS = 1; constant Integer nC = 1; end PM;
         package Two extends PM(nS = 2); end Two;
@@ -909,34 +926,266 @@ def test_redeclared_package_declaration_modifiers():
             Real x[Medium.nS];
         end Inner;
         model Wrap
-            replaceable package Medium = Two(nS = 5);
+            replaceable package Medium = Two(nS = 5) {clause};
             Inner c(redeclare package Medium = Medium);
             Real v[Medium.nS];
         end Wrap;
-        model M Wrap w(redeclare package Medium = Three); end M;
+        model M Wrap w({redeclares}); end M;
     end S;""",
         "S.M",
     )
-    assert flat.symbols["w.v"].dimensions[-1][0].value == 5
-    assert flat.symbols["w.c.x"].dimensions[-1][0].value == 5
+    assert flat.symbols["w.v"].dimensions[-1][0].value == size
+    assert flat.symbols["w.c.x"].dimensions[-1][0].value == size
 
 
-def test_redeclared_model_declaration_modifiers():
-    """Short class modifiers reach a replacement (MLS 7.3.2)."""
+@pytest.mark.parametrize(
+    "clause, redeclares, k, n",
+    [
+        ("constrainedby B", "redeclare model Q = G", 20, 2),
+        ("constrainedby B", "redeclare model Q = D", 1, 1),
+        ("constrainedby B", "", 6, 5),
+        ("", "redeclare model Q = G", 6, 5),
+        ("constrainedby B(k = 6)", "redeclare model Q = G", 6, 2),
+    ],
+)
+def test_redeclared_model_declaration_modifiers(clause, redeclares, k, n):
+    """Short class modifiers reach a replacement only without constrainedby (MLS 7.3.2)."""
     flat = _flatten_inline(
-        """
+        f"""
     package S
         model B parameter Real k = 1; parameter Integer n = 1; Real v[n]; end B;
         model D extends B; end D;
         model G extends B(k = 20, n = 2); end G;
-        model H replaceable model Q = D(k = 6, n = 5); Q q; end H;
-        model M H h(redeclare model Q = G); end M;
+        model H replaceable model Q = D(k = 6, n = 5) {clause}; Q q; end H;
+        model M H h({redeclares}); end M;
     end S;""",
         "S.M",
     )
-    assert flat.symbols["h.q.k"].value == 6
-    assert flat.symbols["h.q.n"].value == 5
-    assert flat.symbols["h.q.v"].dimensions[-1][0].value == 5
+    assert flat.symbols["h.q.k"].value == k
+    assert flat.symbols["h.q.n"].value == n
+    if "(" not in clause:  # Dimensions under a modified clause stay symbolic
+        assert flat.symbols["h.q.v"].dimensions[-1][0].value == n
+
+
+@pytest.mark.parametrize(
+    "model, name, u, n, sizes",
+    [
+        ("Pass", "c.h", True, 2, {"2"}),
+        ("PassTwice", "p.c.h", True, 2, {"2"}),
+        ("PassMiddle", "p.c.h", True, 2, {"2", "n"}),
+        ("PassComponent", "c.h", True, 2, {"2", "n"}),
+        ("Redeclared", "p.c.h", True, 2, {"2", "n"}),
+        ("Direct", "c.h", None, 1, {"1"}),
+        ("DirectClause", "c.h", True, 2, {"2", "n"}),
+        ("MiddleClause", "p.c.h", True, 2, {"2", "n"}),
+        ("InnermostWins", "o.i.c.h", True, 3, {"3"}),
+    ],
+)
+def test_passed_down_replacement_clause_keeps_modifiers(model, name, u, n, sizes):
+    """Modifiers of a clause of the replacement apply, not those a clause hides (MLS 7.3.2)."""
+    flat = _flatten_inline(
+        """
+    package S
+        partial model P
+            parameter Boolean u; parameter Integer n = 1; parameter Real k = 1; Real y[n];
+        end P;
+        model A extends P; end A;
+        model B extends P; end B;
+        partial model Outer
+            replaceable model H = P constrainedby P(final u = true, final n = 2);
+        end Outer;
+        model Cycle
+            replaceable model H = A(u = true, n = 2, k = 5) constrainedby P; H h;
+        end Cycle;
+        model CycleComponent replaceable A h(u = true, n = 2, k = 5) constrainedby P;
+        end CycleComponent;
+        model Plain
+            replaceable model H = P constrainedby P; Cycle c(redeclare model H = H);
+        end Plain;
+        model Middle
+            replaceable model H = A(u = true, n = 2, k = 5) constrainedby P;
+            replaceable model G = P constrainedby P;
+            G h;
+        end Middle;
+        model MiddlePass
+            replaceable model H = A(u = true, n = 2, k = 5) constrainedby P;
+            Middle c(redeclare model G = H);
+        end MiddlePass;
+        model Pass extends Outer; Cycle c(redeclare model H = H); end Pass;
+        model PassTwice extends Outer; Plain p(redeclare model H = H); end PassTwice;
+        model PassMiddle extends Outer; MiddlePass p(redeclare model H = H); end PassMiddle;
+        model PassComponent extends Outer; CycleComponent c(redeclare H h); end PassComponent;
+        model Redeclared Pass p(redeclare model H = B); end Redeclared;
+        model Direct Cycle c(redeclare model H = B); end Direct;
+        model DirectClause
+            Cycle c(redeclare replaceable model H = B constrainedby P(u = true, n = 2));
+        end DirectClause;
+        model MiddleClause
+            MiddlePass p(redeclare replaceable model H = B constrainedby P(u = true, n = 2));
+        end MiddleClause;
+        model Inner3
+            replaceable model H = A(u = true, n = 3); Cycle c(redeclare model H = H);
+        end Inner3;
+        model Outer5
+            replaceable model H = A(u = false, n = 5); Inner3 i(redeclare model H = H);
+        end Outer5;
+        model InnermostWins Outer5 o(redeclare model H = B); end InnermostWins;
+    end S;""",
+        f"S.{model}",
+    )
+    value = flat.symbols[f"{name}.u"].value
+    assert getattr(value, "value", value) is u
+    assert flat.symbols[f"{name}.n"].value == n
+    assert flat.symbols[f"{name}.k"].value == 1
+    size = flat.symbols[f"{name}.y"].dimensions[-1][0]
+    assert str(getattr(size, "value", size)) in sizes
+
+
+@pytest.mark.parametrize(
+    "modifiers, clause_modifiers",
+    [
+        (
+            "redeclare package Medium = Medium, redeclare package Other = Two",
+            "redeclare package Medium = Medium",
+        ),
+        ("p = 6, c(k = 5), redeclare R c", "p = 6, redeclare R c"),
+    ],
+)
+def test_redeclared_component_keeps_modifiers_repeated_in_clause(modifiers, clause_modifiers):
+    """Only the modifiers of the constraining clause reach the replacement (MLS 7.3.2)."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        package PM constant Integer nX = 1; end PM;
+        package Two extends PM(nX = 2); end Two;
+        model C parameter Real k = 1; end C;
+        model R extends C; parameter Real r = 3; end R;
+        model Base
+            replaceable package Medium = PM; replaceable package Other = PM; replaceable C c;
+            parameter Real p = 1; parameter Real q = 1; Real X[Medium.nX]; Real Y[Other.nX];
+        end Base;
+        model V1 extends Base; end V1;
+        model V2 extends Base; end V2;
+        model H
+            package Medium = Two;
+            replaceable V1 v(q = 8, {modifiers}) constrainedby Base({clause_modifiers});
+        end H;
+        model M H h(redeclare V2 v); end M;
+    end S;""",
+        "S.M",
+    )
+    assert flat.symbols["h.v.q"].value == 1
+    assert flat.symbols["h.v.Y"].dimensions[-1][0].value == 1
+    if "Medium" in modifiers:
+        assert flat.symbols["h.v.X"].dimensions[-1][0].value == 2
+    else:
+        assert flat.symbols["h.v.p"].value == 6
+        assert flat.symbols["h.v.c.k"].value == 1
+        assert flat.symbols["h.v.c.r"].value == 3
+
+
+@pytest.mark.parametrize(
+    "declaration, redeclare",
+    [
+        ("replaceable C c(n = 5, k = 9) constrainedby C(n = m, j = 7);", "redeclare D c"),
+        (
+            "replaceable model L = C(n = 5, k = 9) constrainedby C(n = m, j = 7); L c;",
+            "redeclare model L = D",
+        ),
+    ],
+)
+def test_constraining_clause_modifiers(declaration, redeclare):
+    """Clause modifiers apply to the declaration, which overrides them, and to a replacement."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        model C
+            parameter Integer n = 1; parameter Integer j = 1; parameter Integer k = 1;
+        end C;
+        model D extends C; end D;
+        model H constant Integer m = 3; {declaration} end H;
+        model M H a; H b({redeclare}); end M;
+    end S;""",
+        "S.M",
+    )
+    values = {
+        name: symbol.value for name, symbol in flat.symbols.items() if not name.endswith(".m")
+    }
+    assert values == {"a.c.n": 5, "a.c.j": 7, "a.c.k": 9, "b.c.n": 3, "b.c.j": 7, "b.c.k": 1}
+
+
+def test_clause_modifiers_of_overridden_redeclare():
+    """Clause modifiers of a redeclaration apply when it is redeclared again (MLS 7.3.2)."""
+    flat = _flatten_inline(
+        """
+    package S
+        model C
+            parameter Integer n = 1; parameter Integer j = 1; parameter Integer k = 1;
+        end C;
+        model D extends C; end D;
+        model E extends C; end E;
+        model H
+            replaceable C c constrainedby C(j = 9);
+            replaceable model L = C constrainedby C(j = 9); L l;
+        end H;
+        model H1 extends H(
+            redeclare replaceable D c(k = 5) constrainedby C(n = 3),
+            redeclare replaceable model L = D(k = 5) constrainedby C(n = 3));
+        end H1;
+        model M
+            H1 a; H1 b(redeclare E c, redeclare model L = E);
+            H1 d(redeclare E c(n = 8), redeclare model L = E(n = 8));
+        end M;
+    end S;""",
+        "S.M",
+    )
+    expected = {"a": [3, 9, 5], "b": [3, 9, 1], "d": [8, 9, 1]}
+    for name, values in expected.items():
+        for member in "cl":
+            assert [flat.symbols[f"{name}.{member}.{x}"].value for x in "njk"] == values
+
+
+@pytest.mark.parametrize("default", ["", " = 1"])
+def test_redeclared_component_with_modified_clause_keeps_package_constant(default):
+    """A literal package constant keeps its modified value under a modified constrainedby."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        partial package PM constant Integer n{default}; constant Integer m{default}; end PM;
+        package Two extends PM(n = 2, m = 3); end Two;
+        connector T
+            replaceable package Ph = PM; Real v[Ph.n]; Real w[Ph.m];
+        end T;
+        connector Tn extends T(redeclare replaceable package Ph = Two); end Tn;
+        model PartialGround
+            replaceable package Ph = PM;
+            replaceable T t(redeclare package Ph = Ph);
+            Real s(start = Ph.m);
+        equation
+            t.v = zeros(Ph.n);
+            t.w = zeros(Ph.m);
+        end PartialGround;
+        model Ground extends PartialGround(redeclare package Ph = Two, redeclare Tn t); end Ground;
+        model Adapter Ground g; end Adapter;
+        partial model Generic parameter Boolean pu = true; end Generic;
+        model Probe extends Generic; Adapter a; end Probe;
+        partial model Converter end Converter;
+        model Transformer extends Converter; Ground g; end Transformer;
+        model Example
+            replaceable Converter tra;
+            replaceable Generic p constrainedby Generic(pu = false);
+        end Example;
+        model M extends Example(redeclare Probe p, redeclare Transformer tra); end M;
+    end S;""",
+        "S.M",
+    )
+    operands = {eq.left.name: eq.right.operands[0] for eq in flat.equations}
+    assert set(operands) == {"tra.g.t.v", "tra.g.t.w", "p.a.g.t.v", "p.a.g.t.w"}
+    for name, operand in operands.items():
+        size = 2 if name.endswith("v") else 3
+        assert operand.value == size
+        assert flat.symbols[name].dimensions[-1][0].value == size
+    assert flat.symbols["p.a.g.s"].start == 3
 
 
 @pytest.mark.parametrize(

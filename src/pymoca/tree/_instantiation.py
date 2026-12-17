@@ -304,10 +304,13 @@ def _instantiate_extends_symbols(
 
 
 def _update_class_modification_scopes(
-    element: ast.Symbol | ast.ExtendsClause,
+    element: ast.Symbol | ast.ExtendsClause | ast.ConstrainingClause,
     current_scope: InstanceClass,
-) -> ast.Symbol | ast.ExtendsClause:
-    """Update the scopes of modification arguments to the given scope if not already done"""
+) -> ast.Symbol | ast.ExtendsClause | ast.ConstrainingClause:
+    """Update the scopes of modification arguments to the given scope if not already done
+
+    The modifiers of a symbol's constraining clause are put before its own (MLS 7.3.2).
+    """
 
     def resolve_scope(old_scope, new_scope):
         scope = new_scope
@@ -342,10 +345,15 @@ def _update_class_modification_scopes(
             value.symbol_list = [scoped_value(symbol, scope) for symbol in value.symbol_list]
         elif isinstance(value, (ast.ShortClassDefinition, ast.Symbol)):
             value = copy.copy(value)
-            value.class_modification = scoped_value(value.class_modification, scope)
+            value.class_modification = ast.ClassModification(arguments=declared_args(value, scope))
         return value
 
-    scoped_mod_args = scoped_args(element.class_modification, current_scope)
+    def declared_args(declaration, scope: InstanceClass) -> list[ast.ClassModificationArgument]:
+        clause = getattr(declaration, "constraining_clause", None)
+        clause_args = scoped_args(clause.class_modification, scope) if clause else []
+        return clause_args + scoped_args(declaration.class_modification, scope)
+
+    scoped_mod_args = declared_args(element, current_scope)
     if scoped_mod_args or isinstance(element, ast.ExtendsClause):
         element = copy.copy(element)
         element.class_modification = ast.ClassModification(arguments=scoped_mod_args)
@@ -422,7 +430,9 @@ def _instantiate_extends_partially(
             class_extends=extends.is_class_extends,
         )
         class_modification.arguments = (
-            _modifiers(extends) + parent_instance.modification_environment.arguments
+            _constraining_modifiers(parent_instance)
+            + _modifiers(extends)
+            + parent_instance.modification_environment.arguments
         )
     else:
         extends_class = extends
@@ -1102,6 +1112,33 @@ def _modifiers(node) -> list[ast.ClassModificationArgument]:
     return node.class_modification.arguments if node.class_modification else []
 
 
+def _constraining_modifiers(
+    element: InstanceClass | InstanceSymbol,
+) -> list[ast.ClassModificationArgument]:
+    """Return the scoped modifiers of the constraining clause of element's declaration."""
+    scope = element if isinstance(element, InstanceClass) else element.parent_instance
+    return _clause_modifiers(element.ast_ref, cast(InstanceClass, scope))
+
+
+def _clause_modifiers(declaration, scope: InstanceClass) -> list[ast.ClassModificationArgument]:
+    """Return the modifiers of declaration's constraining clause, if any, bound to scope."""
+    clause = declaration.constraining_clause
+    return _modifiers(_update_class_modification_scopes(clause, scope)) if clause else []
+
+
+def _overridden_clause_modifiers(
+    redeclares: list[ast.ClassModificationArgument],
+) -> list[ast.ClassModificationArgument]:
+    """Return the clause modifiers of all redeclares but the last, which they apply to."""
+    return [
+        modifier
+        for arg in redeclares[:-1]
+        for modifier in _clause_modifiers(
+            _redeclared_element(arg.value), cast(InstanceClass, arg.scope)
+        )
+    ]
+
+
 def _redeclared_element(redeclare) -> ast.ShortClassDefinition | ast.Symbol:
     """Return the class or the component that a redeclaration declares."""
     return redeclare.symbol_list[0] if isinstance(redeclare, ast.ComponentClause) else redeclare
@@ -1110,9 +1147,14 @@ def _redeclared_element(redeclare) -> ast.ShortClassDefinition | ast.Symbol:
 def _replacement_modifiers(
     element: InstanceClass | InstanceSymbol,
 ) -> list[ast.ClassModificationArgument]:
-    """Return the scoped modifiers of element's declaration that apply to a replacement."""
+    """Return the scoped modifiers of element's declaration that apply to a replacement.
+
+    A constraining clause hides the declaration's own modifiers (MLS 7.3.2).
+    """
     declaration = element.ast_ref
     assert declaration is not None
+    if declaration.constraining_clause:
+        return _constraining_modifiers(element)
     if isinstance(element, InstanceSymbol):
         return list(_modifiers(declaration))
     if not declaration.is_short_class_definition:  # type: ignore[union-attr]
@@ -1199,6 +1241,7 @@ def _apply_redeclares(
         env_args = redeclare_class.modification_environment.arguments
         outer_args = (
             _replacement_modifiers(redeclare_class)
+            + _overridden_clause_modifiers(pending)
             + [arg for arg in env_args if arg not in pending]
             + _modifiers(outer.value)
             + outer_args
@@ -1225,6 +1268,7 @@ def _apply_redeclares(
     modification_environment.arguments = (
         outer_args
         + _replacement_modifiers(element)
+        + _overridden_clause_modifiers(redeclares)
         + env_args
         + _modifiers(_redeclared_element(redeclare))
     )

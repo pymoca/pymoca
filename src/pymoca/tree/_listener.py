@@ -204,8 +204,8 @@ class TreeWalker:
         :return: True if child needs to be skipped, False otherwise.
         """
         if (
-            isinstance(tree, (ast.Class, ast.Symbol))
-            and child_name in ("parent", "parent_instance")
+            isinstance(tree, (ast.Class, ast.Symbol, ast.ShortClassDefinition))
+            and child_name in ("parent", "parent_instance", "constraining_clause")
             or isinstance(tree, ast.ClassModificationArgument)
             and child_name in ("scope", "__deepcopy__")
             or isinstance(tree, ast.ExtendsClause)
