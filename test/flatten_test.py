@@ -3253,6 +3253,23 @@ def test_tree_walker_extends_cycle():
     assert [e.component.name for e in listener.extends] == ["A"]
 
 
+def test_instance_symbol_attribute_count():
+    """A fresh InstanceSymbol stays under CPython's 30-key compact instance dict"""
+    from pymoca.tree.instance import InstanceSymbol
+
+    symbol = InstanceSymbol()
+    assert len(vars(symbol)) <= 29
+    assert (symbol.redeclared_by, symbol.constraining_clause) == (None, None)
+
+    # A set value survives copying and does not leak to the class default
+    symbol.constraining_clause = ast.ConstrainingClause()
+    for copied in (pickle.loads(pickle.dumps(symbol)), copy.deepcopy(symbol), symbol.clone()):
+        assert isinstance(copied.constraining_clause, ast.ConstrainingClause)
+    assert InstanceSymbol().constraining_clause is None
+    assert len(vars(ast.Symbol())) <= 24
+    assert len(vars(ast.Class())) <= 21
+
+
 if __name__ == "__main__":
     import pytest as _pytest
 
