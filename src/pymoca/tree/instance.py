@@ -71,6 +71,7 @@ class InstanceElement:
 
         self.instantiation_state = instantiation_state
         self.parent_instance = parent_instance
+        self.redeclared_by: ast.ClassModificationArgument | None = None
 
     @property
     def full_instance_name(self) -> str:
