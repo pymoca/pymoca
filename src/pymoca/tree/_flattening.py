@@ -1215,6 +1215,8 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
         return _resolve_param_ref(value.name, flat_class, seen)
     if isinstance(value, ast.ComponentRef) and not value.child:
         return _resolve_param_ref(value.name, flat_class, seen)
+    if isinstance(value, ast.Expression) and str(value.operator) == "size":
+        return _fold_flat_size(value, flat_class, seen)
     if isinstance(value, ast.Expression):
         folded_operands: list[ast.Primary] = []
         for operand in value.operands:
@@ -1237,6 +1239,77 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
         except Exception:
             return None
     return None
+
+
+def _fold_flat_size(
+    call: ast.Expression, flat_class: InstanceClass, seen: set[str]
+) -> ast.Primary | None:
+    """Fold size(a, i) of a flat array parameter or constant to an ast.Primary literal"""
+    if len(call.operands) != 2:
+        return None
+    array, index = call.operands
+    if isinstance(array, ast.ComponentRef) and not array.child and not _has_subscript(array):
+        name = array.name
+        # A flat reference keeps one index list per name level written at the reference site
+        n_levels = len(array.indices)
+    elif isinstance(array, InstanceSymbol):
+        name = array.name
+        n_levels = 1
+    else:
+        return None
+    folded_index = _fold_flat_value(index, flat_class, seen)
+    sym = flat_class.symbols.get(name)
+    if folded_index is None or not isinstance(folded_index.value, int) or sym is None:
+        return None
+    if not {"parameter", "constant"} & set(sym.prefixes):
+        return None
+    levels = [_array_dims(dims) for dims in (sym.dimensions or [[]])]
+    # A symbol operand does not tell which component levels its reference site sees
+    if isinstance(array, InstanceSymbol) and any(levels[:-1]):
+        return None
+    # An unflattened symbol does not carry its enclosing component dimensions yet
+    if n_levels > len(levels):
+        return None
+    # A class segment such as Medium adds no dimension level
+    if n_levels > 1 and name.count(".") + 1 != len(levels):
+        return None
+    visible_outer = [dim for dims in levels[-n_levels:-1] for dim in dims]
+    i = folded_index.value
+    visible = visible_outer + levels[-1]
+    if not 1 <= i <= len(visible):
+        return None
+    dim = visible[i - 1]
+    if isinstance(dim, ast.Primary) and isinstance(dim.value, int):
+        return dim
+    if i <= len(visible_outer):
+        return None
+    i -= len(visible_outer)
+    if name in seen:
+        return None
+    # A colon dimension takes its size from the binding (MLS 10.1)
+    shape = _literal_shape(sym.value, flat_class, seen | {name})
+    # The parser stores a one-row matrix [a, b] as flat as the vector {a, b}
+    if shape is None or len(shape) != len(levels[-1]):
+        return None
+    return ast.Primary(value=shape[i - 1])
+
+
+def _literal_shape(value: object, flat_class: InstanceClass, seen: set[str]) -> list[int] | None:
+    """Return the shape of a rectangular array literal with scalar leaves, else None"""
+    if not isinstance(value, ast.Array):
+        # An array-valued leaf such as c in [c; c] leaves the shape unknown
+        return [] if _fold_flat_value(value, flat_class, seen) is not None else None
+    shapes = [_literal_shape(v, flat_class, seen) for v in value.values]
+    first = shapes[0] if shapes else None
+    # Array elements of a matrix row are concatenated along the second axis (MLS 10.4.2.1)
+    if first is None or any(s != first for s in shapes) or (value.bracket_row and first):
+        return None
+    return [len(shapes), *first]
+
+
+def _array_dims(dims: list) -> list:
+    """Drop the placeholder that marks a scalar level from a list of dimensions."""
+    return [dim for dim in dims if not (isinstance(dim, ast.Primary) and dim.value is None)]
 
 
 def _evaluate_parameter_values(flat_class: InstanceClass) -> None:

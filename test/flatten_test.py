@@ -1009,6 +1009,16 @@ def test_expression_evaluator_via_dimensions_componentref():
         ("parameter Integer n = 1; Real x[n + 1];", "(n = k)", 4),
         ("Real x[n]; parameter Integer n = 1;", "(n = k)", 3),
         ("parameter Integer n = 1; C x[n];", "(n = k)", 3),
+        ("parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];", "", 2),
+        (
+            "parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];",
+            "(y = {1, 2, 3})",
+            3,
+        ),
+        ("parameter Real y[4] = ones(4); parameter Integer n = size(y, 1); Real x[n];", "", 4),
+        ("parameter Real y[:, :] = {{1, 2, 3}}; Real x[size(y, 2)];", "", 3),
+        ("parameter Real y[:] = {1, 2}; Real x[size(y, 1) + 1];", "", 3),
+        ("parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); C x[n];", "", 2),
     ],
 )
 def test_dimension_through_parameter(plain, modification, expected):
@@ -1095,6 +1105,205 @@ def test_dimension_expression_keeps_operand_symbols(model):
     }
     values = {name: flat.symbols[name].value for name in ("n", "m")}
     assert {name: getattr(v, "value", v) for name, v in values.items()} == {"n": 2, "m": 3}
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("Real x[size(p.y, 1)];", 3),
+        ("Real x[size(p.y, 2)];", 2),
+        ("Real x[size(p.w, 2)];", 2),
+        ("parameter Integer n = size(p.y, 1); Real x[n];", 3),
+        ("Real x[p[1].n];", 2),
+    ],
+)
+def test_dimension_size_of_component_array(decls, expected):
+    """size() of a member of an array of components counts the component dimensions."""
+    flat = _flatten_inline(
+        f"""
+    model P
+        parameter Real y[2] = {{1, 2}};
+        parameter Real w[:] = {{1, 2}};
+        parameter Integer n = size(y, 1);
+        Real z[size(w, 1)];
+    end P;
+    model M P p[3]; {decls} end M;""",
+        "M",
+    )
+    assert _dim(flat, "p.z", 1) == 2
+    assert _dim(flat, "x", 0) == expected
+
+
+def test_dimension_size_of_symbolic_component_axis():
+    """size() on a symbolic component axis stays symbolic, not the colon member's length."""
+    flat = _flatten_inline(
+        """
+    model P parameter Real y[:] = {1, 2}; end P;
+    model M parameter Integer n; P p[n]; Real x[size(p.y, 1)]; Real z[size(p.y, 2)]; end M;""",
+        "M",
+    )
+    assert not isinstance(_dim(flat, "x", 0), int)
+    assert _dim(flat, "z", 0) == 2
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [
+        "model M Real x[size(p.y, 1)]; P p[3]; end M;",
+        "model B P p[3]; end B; model M extends B; Real x[size(p.y, 1)]; end M;",
+    ],
+)
+def test_dimension_size_of_unflattened_component_array(classes):
+    """size() of a member of a later-flattened array of components never folds to the member axis."""
+    flat = _flatten_inline(f"model P parameter Real y[4] = ones(4); end P; {classes}", "M")
+    assert isinstance(dim := _dim(flat, "x", 0), ast.Node) or dim == 3
+
+
+@pytest.mark.parametrize(
+    "decls, evaluate_parameters, checked",
+    [
+        ("Comp c[2]; Comp d;", False, ["d.x1", "d.x2"]),
+        ("Comp c[2];", True, ["c.n1", "c.n2"]),
+    ],
+)
+def test_size_of_package_constant_in_component_array(decls, evaluate_parameters, checked):
+    """size() of a package constant never takes the enclosing component array dimension."""
+    ast_tree = parser.parse(
+        f"""
+    package Lib
+    package PM
+        constant String names[:] = {{"a", "b", "c", "d", "e"}};
+        constant Real y[5] = {{1, 2, 3, 4, 5}};
+    end PM;
+    model Comp
+        replaceable package Medium = PM;
+        parameter Integer n1 = size(Medium.names, 1);
+        parameter Integer n2 = size(Medium.y, 1);
+        Real x1[size(Medium.names, 1)];
+        Real x2[size(Medium.y, 1)];
+    end Comp;
+    model M {decls} end M;
+    end Lib;"""
+    )
+    flat = tree.flatten_class(ast_tree, "Lib.M", evaluate_parameters=evaluate_parameters)
+    for name in checked:
+        sym = flat.symbols[name]
+        value = sym.value if name.split(".")[-1].startswith("n") else sym.dimensions[-1][0]
+        assert not (isinstance(value, ast.Primary) and value.value not in (None, 5)), name
+
+
+def test_dimension_size_axis_of_2d_arrays():
+    """size() picks the requested axis of a matrix and of a 2-D array of components."""
+    flat = _flatten_inline(
+        """
+    model P
+        parameter Real y[2, 5] = ones(2, 5);
+        Real a[na];
+        Real b[nb];
+        parameter Integer na = size(y, 1), nb = size(y, 2);
+    end P;
+    model M
+        P p[3, 4];
+        Real a[size(p.y, 1)]; Real b[size(p.y, 2)]; Real c[size(p.y, 3)]; Real d[size(p.y, 4)];
+    end M;""",
+        "M",
+    )
+    for name, size in {"a": 3, "b": 4, "c": 2, "d": 5}.items():
+        assert flat.symbols[name].dimensions[0][0].value == size
+    assert flat.symbols["p.a"].dimensions[-1][0].value == 2
+    assert flat.symbols["p.b"].dimensions[-1][0].value == 5
+
+
+@pytest.mark.parametrize(
+    "declaration, axis, expected",
+    [
+        ("y[:, :] = [1, 1]", 1, None),
+        ("y[:, :] = [1, 2, 3]", 2, None),
+        ("y[:, :] = [1, 2, 3; 4, 5, 6]", 1, 2),
+        ("y[:, :] = [1, 2, 3; 4, 5, 6]", 2, 3),
+        ("y[:, :] = {{1, 2, 3}}", 1, 1),
+        ("y[:, :] = {{1, 2, 3}, {4, 5, 6}}", 1, 2),
+        ("y[:, :] = {{1, 2, 3}, {4, 5, 6}}", 2, 3),
+        ("y[:, :] = [{1, 2, 3}, {4, 5, 6}]", 1, None),
+        ("y[:, :] = [{1, 2, 3}, {4, 5, 6}]", 2, None),
+        ("y[:, :] = [{1, 2, 3}]", 1, None),
+        ("y[:, :] = [1; 2]", 1, 2),
+        ("y[:, :] = [-1, s; 3, 2 * s]", 2, 2),
+        ("y[:] = {1, 2}", 0, None),
+        ("y[:] = {1, 2}", 2, None),
+    ],
+)
+def test_dimension_size_of_matrix_binding(declaration, axis, expected):
+    """size() of a colon dimension folds only for an axis in range whose binding nesting matches."""
+    flat = _flatten_inline(
+        f"model M parameter Real s = 1; parameter Real {declaration};"
+        f" Real x[size(y, {axis})]; end M;",
+        "M",
+    )
+    dim = _dim(flat, "x", 0)
+    assert isinstance(dim, ast.Node) if expected is None else dim == expected
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("parameter Integer a[:] = {size(a, 1), 2};", None),
+        ("parameter Integer a[:] = {size(b, 1)}; parameter Integer b[:] = {size(a, 1)};", None),
+        (
+            "parameter Integer a[:] = {size(b, 1), size(b, 1), 1};"
+            " parameter Integer b[:] = {size(c, 1), 2}; parameter Integer c[:] = {1, 2, 3, 4};",
+            3,
+        ),
+    ],
+)
+def test_dimension_size_of_cyclic_binding(decls, expected):
+    """size() of a colon array whose binding refers back to it stays symbolic."""
+    flat = _flatten_inline(f"model M {decls} Real x[size(a, 1)]; end M;", "M")
+    dim = _dim(flat, "x", 0)
+    assert isinstance(dim, ast.Node) if expected is None else dim == expected
+
+
+@pytest.mark.parametrize("evaluate_parameters", [False, True])
+@pytest.mark.parametrize(
+    "decls",
+    [
+        "parameter Real a[2, 3] = {{1, 2, 3}, {4, 5, 6}}; parameter Integer s[2] = size(a);"
+        " Real x[s[1]]; Real y[size(a, 2)];",
+        "Real x[s[1]]; Real y[size(a, 2)]; parameter Integer s[2] = size(a);"
+        " parameter Real a[2, 3] = {{1, 2, 3}, {4, 5, 6}};",
+    ],
+)
+def test_dimension_through_one_argument_size(decls, evaluate_parameters):
+    """A dimension folding through a one-argument size(a) binding translates."""
+    ast_tree = parser.parse(f"model M {decls} end M;")
+    flat = tree.flatten_class(ast_tree, "M", evaluate_parameters=evaluate_parameters)
+    assert _dim(flat, "y", 0) == 3
+    assert isinstance(x := _dim(flat, "x", 0), ast.Node) or x == 2
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("parameter Integer n = size(y, 1); Real x[n]; Real y[3];", 3),
+        ("parameter Real y[2, 5] = ones(2, 5); Real x[size(y[1], 1)];", 5),
+        ("parameter Real y[2, 5] = ones(2, 5); parameter Integer n = size(y[1], 1); Real x[n];", 5),
+        ("parameter Real y[:, :] = fill(1.0, 2, 3); Real x[size(y, 2)];", 3),
+        ("parameter Real c[3] = ones(3); parameter Real y[:, :] = [c; c]; Real x[size(y, 1)];", 6),
+        ("parameter Real c[3] = ones(3); parameter Real y[:, :] = [c; c]; Real x[size(y, 2)];", 1),
+        ("parameter Real y[:, :] = [ones(2, 2); ones(2, 2)]; Real x[size(y, 1)];", 4),
+        ("parameter Real y[:, :] = [ones(2, 2); ones(2, 2)]; Real x[size(y, 2)];", 2),
+        ("parameter Real c[:] = {2, 3}; parameter Real y[:, :] = [1; c]; Real x[size(y, 1)];", 3),
+        (
+            "parameter Real c[:] = {2, 3}; parameter Real y[:, :] = [4, c; 1, 2, 3];"
+            " Real x[size(y, 2)];",
+            3,
+        ),
+    ],
+)
+def test_dimension_size_of_subscript_or_call_binding(decls, expected):
+    """size() of a subscripted array or of a colon array bound to a call is right or symbolic."""
+    flat = _flatten_inline(f"model M {decls} end M;", "M")
+    assert isinstance(dim := _dim(flat, "x", 0), ast.Node) or dim == expected
 
 
 @pytest.mark.parametrize(

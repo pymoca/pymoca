@@ -201,6 +201,8 @@ class Primary(Node):
 class Array(Node):
     def __init__(self, **kwargs):
         self.values: list[Expression | Primary | ComponentRef | Array | ForArray] = []
+        # A row of a [a, b; c, d] matrix constructor, stored like the vector {a, b}
+        self.bracket_row: bool = False
         super().__init__(**kwargs)
 
     def __repr__(self):
