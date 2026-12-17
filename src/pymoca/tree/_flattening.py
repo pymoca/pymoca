@@ -13,7 +13,8 @@ import copy
 import math
 import operator
 import sys
-from collections import OrderedDict
+from collections import ChainMap, OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast, overload
 
@@ -354,6 +355,7 @@ def _resolve_dimensions(
     Each element in symbol.dimensions is a list of dimension specifiers.
     ComponentRef and Expression elements are resolved to Primary(value=int(...)).
     """
+    symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
     for dim_list in symbol.dimensions:
         for i, elem in enumerate(dim_list):
             if isinstance(elem, ast.Primary) or isinstance(elem, ast.Slice):
@@ -363,9 +365,7 @@ def _resolve_dimensions(
                 # no base-vs-derived asymmetry, so name_flat_class is not needed.
                 resolved = _resolve_name(elem, instance, ctx)
                 if isinstance(resolved, InstanceSymbol):
-                    folded = _fold_flat_value(resolved.value, ctx.flat_class, {resolved.name})
-                    if folded is None:
-                        folded = _get_constant_value(resolved)
+                    folded = _fold_flat_value(resolved.value, symbols, {resolved.name})
                     if isinstance(folded, ast.Primary) and isinstance(folded.value, (int, float)):
                         dim_list[i] = ast.Primary(value=int(folded.value))
             elif isinstance(elem, ast.Expression):
@@ -382,7 +382,7 @@ def _resolve_dimensions(
                 if not isinstance(result, (int, float)):
                     # Operands bound to other parameters fold through their flat values
                     flat_elem = _flatten_expression_crefs(elem, instance, ctx)
-                    folded = _fold_flat_value(flat_elem, ctx.flat_class, set())
+                    folded = _fold_flat_value(flat_elem, symbols, set())
                     result = folded.value if folded is not None else None
                 if isinstance(result, (int, float)):
                     dim_list[i] = ast.Primary(value=int(result))
@@ -1222,7 +1222,9 @@ def _get_parameter_value_from_chain(isym: InstanceSymbol) -> ast.Primary | None:
         return None
 
 
-def _resolve_param_ref(name: str, flat_class: InstanceClass, seen: set[str]) -> ast.Primary | None:
+def _resolve_param_ref(
+    name: str, symbols: Mapping[str, ast.Symbol], seen: set[str]
+) -> ast.Primary | None:
     """Resolve a flat parameter/constant name to its literal value, following chains
 
     Returns None when the chain is unresolvable or cyclic
@@ -1230,13 +1232,15 @@ def _resolve_param_ref(name: str, flat_class: InstanceClass, seen: set[str]) -> 
     if name in seen:
         return None
     seen = seen | {name}
-    flat_sym = flat_class.symbols.get(name)
+    flat_sym = symbols.get(name)
     if flat_sym is None:
         return None
-    return _fold_flat_value(flat_sym.value, flat_class, seen)
+    return _fold_flat_value(flat_sym.value, symbols, seen)
 
 
-def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Primary | None:
+def _fold_flat_value(
+    value, symbols: Mapping[str, ast.Symbol], seen: set[str]
+) -> ast.Primary | None:
     """Fold an already-flattened value to an ast.Primary literal if possible
 
     Return None if any operand is unresolvable (e.g. references a non-constant variable
@@ -1248,19 +1252,16 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
         return value
     if isinstance(value, (int, float, bool, str)):
         return ast.Primary(value=value)
-    if isinstance(value, InstanceSymbol):
-        if value.name in flat_class.symbols:
-            return _resolve_param_ref(value.name, flat_class, seen)
-        # A modification-value placeholder carries its own binding
-        return _fold_flat_value(value.value, flat_class, seen | {value.name})
+    if isinstance(value, InstanceSymbol) and value.name in symbols:
+        return _resolve_param_ref(value.name, symbols, seen)
     if isinstance(value, ast.ComponentRef) and not value.child:
-        return _resolve_param_ref(value.name, flat_class, seen)
+        return _resolve_param_ref(value.name, symbols, seen)
     if isinstance(value, ast.Expression) and str(value.operator) == "size":
-        return _fold_flat_size(value, flat_class, seen)
+        return _fold_flat_size(value, symbols, seen)
     if isinstance(value, ast.Expression):
         folded_operands: list[ast.Primary] = []
         for operand in value.operands:
-            folded_operand = _fold_flat_value(operand, flat_class, seen)
+            folded_operand = _fold_flat_value(operand, symbols, seen)
             if folded_operand is None:
                 return None
             folded_operands.append(folded_operand)
@@ -1282,35 +1283,29 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
 
 
 def _fold_flat_size(
-    call: ast.Expression, flat_class: InstanceClass, seen: set[str]
+    call: ast.Expression, symbols: Mapping[str, ast.Symbol], seen: set[str]
 ) -> ast.Primary | None:
     """Fold size(a, i) of a flat array parameter or constant to an ast.Primary literal"""
     if len(call.operands) != 2:
         return None
     array, index = call.operands
-    if isinstance(array, ast.ComponentRef) and not array.child and not _has_subscript(array):
-        name = array.name
-        # A flat reference keeps one index list per name level written at the reference site
-        n_levels = len(array.indices)
-    elif isinstance(array, InstanceSymbol):
-        name = array.name
-        n_levels = 1
-    else:
+    if not isinstance(array, ast.ComponentRef) or array.child or _has_subscript(array):
         return None
-    folded_index = _fold_flat_value(index, flat_class, seen)
-    sym = flat_class.symbols.get(name)
+    folded_index = _fold_flat_value(index, symbols, seen)
+    sym = symbols.get(array.name)
     if folded_index is None or not isinstance(folded_index.value, int) or sym is None:
         return None
     if not {"parameter", "constant"} & set(sym.prefixes):
         return None
     levels = [_array_dims(dims) for dims in (sym.dimensions or [[]])]
-    # A symbol operand does not tell which component levels its reference site sees
-    if isinstance(array, InstanceSymbol) and any(levels[:-1]):
-        return None
     # An unflattened symbol does not carry its enclosing component dimensions yet
-    if n_levels > len(levels):
+    if len(array.indices) > len(levels):
         return None
-    visible_outer = [dim for dims in levels[-n_levels:-1] for dim in dims]
+    # A class segment such as Medium in Medium.y has no dimension level
+    if len(array.indices) > 1 and array.name.count(".") + 1 != len(levels):
+        return None
+    # A flat reference keeps one index list per name level written at the reference site
+    visible_outer = [dim for dims in levels[-len(array.indices) : -1] for dim in dims]
     i = folded_index.value
     visible = visible_outer + levels[-1]
     if not 1 <= i <= len(visible):
@@ -1322,19 +1317,21 @@ def _fold_flat_size(
         return None
     i -= len(visible_outer)
     # A colon dimension takes its size from the binding (MLS 10.1)
-    shape = _literal_shape(sym.value, flat_class, seen)
+    shape = _literal_shape(sym.value, symbols, seen)
     # The parser stores a one-row matrix [a, b] as flat as the vector {a, b}
     if shape is None or len(shape) != len(levels[-1]):
         return None
     return ast.Primary(value=shape[i - 1])
 
 
-def _literal_shape(value: object, flat_class: InstanceClass, seen: set[str]) -> list[int] | None:
+def _literal_shape(
+    value: object, symbols: Mapping[str, ast.Symbol], seen: set[str]
+) -> list[int] | None:
     """Return the shape of a rectangular array literal with scalar leaves, else None"""
     if not isinstance(value, ast.Array):
-        # An array-valued leaf such as c in [c; c] adds axes (MLS 10.4.2.1)
-        return [] if _fold_flat_value(value, flat_class, seen) is not None else None
-    shapes = [_literal_shape(v, flat_class, seen) for v in value.values]
+        # An array-valued leaf such as c in [c; c] leaves the shape unknown
+        return [] if _fold_flat_value(value, symbols, seen) is not None else None
+    shapes = [_literal_shape(v, symbols, seen) for v in value.values]
     first = shapes[0] if shapes else None
     # Array elements of a matrix row are concatenated along the second axis (MLS 10.4.2.1)
     if first is None or any(s != first for s in shapes) or (value.bracket_row and first):
@@ -1356,7 +1353,7 @@ def _evaluate_parameter_values(flat_class: InstanceClass) -> None:
     for sym in flat_class.symbols.values():
         if not (_FOLD_PREFIXES & set(sym.prefixes)):
             continue
-        folded = _fold_flat_value(sym.value, flat_class, set())
+        folded = _fold_flat_value(sym.value, flat_class.symbols, set())
         if folded is not None:
             sym.value = folded
 
@@ -1674,7 +1671,14 @@ def _resolve_unflattened_binding(
     ):
         early = copy.copy(declared)
         _resolve_modifications(early, ctx)
-        symbol.value = _scalar_to_primary(early.value)
+        value = _scalar_to_primary(early.value)
+        # Only literals are kept: names in the binding need not be flat symbol names
+        symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
+        folded = _fold_flat_value(value, symbols, {symbol.name})
+        if folded is not None:
+            symbol.value = folded
+        elif _literal_shape(value, symbols, {symbol.name}) is not None:
+            symbol.value = value
 
 
 def _instantiate_element(
