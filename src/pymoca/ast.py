@@ -557,6 +557,7 @@ class Symbol(Node):
         self.order: int = 0
         self.visibility: Visibility = Visibility.PUBLIC
         self.class_modification: ClassModification | None = None
+        self.constraining_clause: ConstrainingClause | None = None
         self.parent: Class | None = None
         # Set by flattening on connector stub symbols, not a parse-time arg.
         self._connector_type: Class | None = None
@@ -741,6 +742,18 @@ class ClassModificationArgument(Node):
         return new
 
 
+class ConstrainingClause(Node):
+    def __init__(self, **kwargs):
+        self.component: ComponentRef = ComponentRef()
+        self.class_modification: ClassModification | None = None
+        super().__init__(**kwargs)
+
+    def __repr__(self):
+        return "{}(component={}, class_modification={!r})".format(
+            type(self).__name__, self.component, self.class_modification
+        )
+
+
 class ExtendsClause(Node):
     def __init__(self, **kwargs):
         self.component: ComponentRef | None = None
@@ -784,6 +797,7 @@ class Class(Node):
         self.parent: Class | None = None
         self.visibility: Visibility = Visibility.PUBLIC
         self.is_short_class_definition: bool = False
+        self.constraining_clause: ConstrainingClause | None = None
         self.enumeration: bool = False  # True iff this is an enumeration type
         super().__init__(**kwargs)
 
