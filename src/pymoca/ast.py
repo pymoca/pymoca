@@ -201,6 +201,8 @@ class Primary(Node):
 class Array(Node):
     def __init__(self, **kwargs):
         self.values: list[Expression | Primary | ComponentRef | Array | ForArray] = []
+        # A row of a [a, b; c, d] matrix constructor, stored like the vector {a, b}
+        self.bracket_row: bool = False
         super().__init__(**kwargs)
 
     def __repr__(self):
@@ -555,6 +557,7 @@ class Symbol(Node):
         self.order: int = 0
         self.visibility: Visibility = Visibility.PUBLIC
         self.class_modification: ClassModification | None = None
+        self.constraining_clause: ConstrainingClause | None = None
         self.parent: Class | None = None
         # Set by flattening on connector stub symbols, not a parse-time arg.
         self._connector_type: Class | None = None
@@ -685,6 +688,7 @@ class ShortClassDefinition(Node):
         self.component: ComponentRef = ComponentRef()
         self.class_modification: ClassModification = ClassModification()
         self.replaceable: bool = False
+        self.constraining_clause: ConstrainingClause | None = None
         super().__init__(**kwargs)
 
     def __repr__(self):
@@ -739,6 +743,18 @@ class ClassModificationArgument(Node):
         return new
 
 
+class ConstrainingClause(Node):
+    def __init__(self, **kwargs):
+        self.component: ComponentRef = ComponentRef()
+        self.class_modification: ClassModification | None = None
+        super().__init__(**kwargs)
+
+    def __repr__(self):
+        return "{}(component={}, class_modification={!r})".format(
+            type(self).__name__, self.component, self.class_modification
+        )
+
+
 class ExtendsClause(Node):
     def __init__(self, **kwargs):
         self.component: ComponentRef | None = None
@@ -782,6 +798,7 @@ class Class(Node):
         self.parent: Class | None = None
         self.visibility: Visibility = Visibility.PUBLIC
         self.is_short_class_definition: bool = False
+        self.constraining_clause: ConstrainingClause | None = None
         self.enumeration: bool = False  # True iff this is an enumeration type
         super().__init__(**kwargs)
 

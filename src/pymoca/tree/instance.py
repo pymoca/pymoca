@@ -71,6 +71,9 @@ class InstanceElement:
 
         self.instantiation_state = instantiation_state
         self.parent_instance = parent_instance
+        self.redeclared_by: ast.ClassModificationArgument | None = None
+        # Redeclared where constraining-clause modifiers apply
+        self.constrained = False
 
     @property
     def full_instance_name(self) -> str:
@@ -112,6 +115,15 @@ def element_instance_name_tuple(element: InstanceElement) -> tuple[str, ...]:
 def element_instance_full_name(element: InstanceElement) -> str:
     """Return fully-qualified instance name of an element"""
     return ".".join(element_instance_name_tuple(element))
+
+
+def element_path_within(
+    element: InstanceElement, ancestor: InstanceElement
+) -> tuple[str, ...] | None:
+    """Return the instance path of element relative to ancestor, or None if outside it"""
+    path = element_instance_name_tuple(element)
+    root = element_instance_name_tuple(ancestor)
+    return path[len(root) :] if path[: len(root)] == root else None
 
 
 class InstanceClass(InstanceElement, ast.Class):
