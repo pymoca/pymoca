@@ -122,7 +122,6 @@ def _flatten_instance(
     *,
     guard: RecursionGuard | None = None,
     opts: LookupOptions | None = None,
-    prefix: str = "",
 ) -> None:
     """Flatten an instance class
 
@@ -131,13 +130,22 @@ def _flatten_instance(
         are accumulated directly into ``flat_class.functions``
     :param guard: Cycle detection state shared across a single operation
     :param opts: Name lookup options (instantiate_in_place, search flags, etc.)
-    :param prefix: The prefix for the current instance
     :return: None
 
     The passed instance may be updated by fully instantiating elements as needed.
     We allow the top-level flattened instance to retain connectors so that we can
     flatten a set of components and connect them together later.
     """
+    ctx = FlatteningContext(
+        flat_class=flat_class,
+        guard=guard if guard is not None else RecursionGuard(),
+        opts=opts if opts is not None else LookupOptions(),
+    )
+    _flatten_into(instance, "", ctx)
+
+
+def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) -> None:
+    """Flatten an instance into ``ctx.flat_class`` with its symbols named under ``prefix``."""
     # Outline of spec 3.5 section 5.6.2 *Generation of the flat equation system*.
     # "Simple Type" below means Integer, Real, Boolean, String, enumeration, Clock,
     # or External Object.
@@ -179,11 +187,7 @@ def _flatten_instance(
     #
     # 3 Process transitions in the flattened tree (TODO)
 
-    if guard is None:
-        guard = RecursionGuard()
-    if opts is None:
-        opts = LookupOptions()
-    ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
+    flat_class = ctx.flat_class
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
@@ -245,13 +249,7 @@ def _flatten_instance(
             # 1.6 Recursively "handle" non-simple types
             symbols_before_recursive = set(flat_class.symbols.keys())
             assert isinstance(flat_symbol.type, InstanceClass)
-            _flatten_instance(
-                flat_symbol.type,
-                flat_class,
-                guard=guard,
-                opts=opts,
-                prefix=flat_name,
-            )
+            _flatten_into(flat_symbol.type, flat_name, ctx)
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
             # Always propagate (including scalar [[None]]) to preserve nesting depth
@@ -292,13 +290,7 @@ def _flatten_instance(
     for extends in instance.extends:  # type: ignore[attr-defined]
         if not isinstance(extends, InstanceClass):
             continue
-        _flatten_instance(
-            extends,
-            flat_class,
-            guard=guard,
-            opts=opts,
-            prefix=prefix,
-        )
+        _flatten_into(extends, prefix, ctx)
 
     # 1.7 Resolve references in equations and algorithms
     _collect_and_resolve_equations(instance, prefix, ctx)
@@ -402,7 +394,7 @@ def _resolve_modification_attribute(
     # simple-type variables into equations. Here we only set the resolved value on the
     # symbol (`setattr` below). `_generate_value_equations` emits equations in a second
     # pass after all recursion completes because a value expression may reference a
-    # not-yet-processed symbol and each `_flatten_instance` recursion can mutate
+    # not-yet-processed symbol and each `_flatten_into` recursion can mutate
     # `flat_class.symbols`.
     mod = cast(ast.ElementModification, arg.value)
     value = mod.modifications[0]
@@ -1398,7 +1390,7 @@ def _resolve_name(
     pass.
     """
 
-    # Implements points A-C of the MLS 5.6.2 outline in _flatten_instance: resolve the
+    # Implements points A-C of the MLS 5.6.2 outline in _flatten_into: resolve the
     # reference to the real instance, rename it to the global unique dot-separated
     # identifier, instantiating classes and symbols as needed along the way.
 
@@ -1462,7 +1454,7 @@ def _resolve_name(
         element = found
 
     # Deduplication against name_flat_class.symbols is intentionally skipped: entries
-    # there may have been registered by _flatten_instance's direct path without updating
+    # there may have been registered by _flatten_into's direct path without updating
     # parent_instance, so returning them would give the wrong parent for
     # modification-value clones.  Multiple modifications referencing the same symbol
     # will receive distinct clones — safe as long as consumers key off the name string
