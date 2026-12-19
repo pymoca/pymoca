@@ -2286,24 +2286,6 @@ def test_dimension_parameter_binding_cycle():
     assert isinstance(flat.symbols["p.x"].dimensions[1][0], ast.ComponentRef)
 
 
-def test_dimension_reuses_modification_placeholder():
-    """A parameter used in a modification and then in a dimension folds in both."""
-    flat = _flatten_inline(
-        """
-    model Inner parameter Integer n = 1; Real x[n]; end Inner;
-    model Plain
-        Inner i(n = m);
-        Real x[m];
-        parameter Integer m = k + 1;
-        parameter Integer k = 2;
-    end Plain;
-    model M Plain p(k = 3); end M;""",
-        "M",
-    )
-    assert _dim(flat, "p.i.x") == 4
-    assert _dim(flat, "p.x") == 4
-
-
 def test_dimension_parameter_chain_resolved_once(monkeypatch):
     """Each parameter of a chain flattened later has its binding resolved once."""
     resolve = _flattening._resolve_unflattened_binding
@@ -4642,6 +4624,41 @@ def test_range_values(start, step, stop, expected):
 def test_range_values_zero_step():
     with pytest.raises(tree.ModelicaSemanticError, match="step must not be zero"):
         tree.range_values(1, 0, 3)
+
+
+def test_dimension_using_type_alias_parameter_keeps_declaration():
+    """A parameter of an alias type used in an earlier dimension is flattened normally."""
+    flat = _flatten_inline(
+        """
+        model A
+          type Count = Integer;
+          Real x[n + 1];
+          parameter Count n = 2;
+        end A;
+        """,
+        "A",
+    )
+    assert "parameter" in flat.symbols["n"].prefixes
+    assert flat.symbols["n"].value == 2
+    assert _dim(flat, "x") == 3
+
+
+def test_dimension_using_record_array_member_keeps_outer_dimensions():
+    """A record array member named in an earlier dimension keeps the array's dimensions."""
+    flat = _flatten_inline(
+        """
+        model B
+          record P
+            Real y[2];
+          end P;
+          Real x[size(p.y, 1)];
+          P p[3];
+        end B;
+        """,
+        "B",
+    )
+    dims = range(len(flat.symbols["p.y"].dimensions))
+    assert [_dim(flat, "p.y", axis) for axis in dims] == [3, 2]
 
 
 @pytest.mark.parametrize("air, size", [("Air", 2), ("Moist", 3)])

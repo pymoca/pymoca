@@ -67,6 +67,8 @@ class FlatteningContext:
     iteration_variables: frozenset[str] = frozenset()
     # Not-yet-flattened model symbols with resolved bindings, by flat name
     placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
+    # Flat names registered by name lookup before their symbol was flattened
+    early_names: set[str] = field(default_factory=set)
     # Resolving a not-yet-flattened constant, whose binding is kept only if it folds
     early_constant: bool = False
 
@@ -211,6 +213,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        _drop_early_symbols(flat_class, flat_name, ctx.early_names)
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
@@ -323,6 +326,14 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
     # Steps 1.9, 2, and 3 are done outside the recursion in the caller
 
 
+def _drop_early_symbols(flat_class: InstanceClass, flat_name: str, early_names: set[str]) -> None:
+    """Drop early-registered symbols named flat_name or one of its members."""
+    member_prefix = flat_name + "."
+    for name in [n for n in early_names if n == flat_name or n.startswith(member_prefix)]:
+        flat_class.symbols.pop(name, None)
+        early_names.discard(name)
+
+
 def _apply_outer_variability(sym: InstanceSymbol, outer: str) -> None:
     """Apply an enclosing component's variability prefix if more restrictive (MLS 4.4.4.1)."""
     inner = next((p for p in _VARIABILITY_ORDER if p in sym.prefixes), None)
@@ -357,7 +368,7 @@ def _resolve_dimensions(
                 # Dimension refs are always declared in the same class (instance);
                 # no base-vs-derived asymmetry, so name_flat_class is not needed.
                 resolved = _resolve_name(elem, instance, ctx)
-                if _names_set_parameter(elem, resolved, ctx):
+                if _names_set_parameter(elem, resolved, symbols, ctx):
                     # A local name could bind to an unrelated flat symbol
                     dim_list[i] = ast.ComponentRef(name=resolved.name)
                 if isinstance(resolved, InstanceSymbol) and not resolved.incomplete:
@@ -387,6 +398,7 @@ def _resolve_dimensions(
 def _names_set_parameter(
     ref: ast.ComponentRef,
     resolved: InstanceClass | InstanceSymbol,
+    symbols: Mapping[str, ast.Symbol],
     ctx: FlatteningContext,
 ) -> bool:
     """Return whether ref names a whole parameter that has, or can still get, a value."""
@@ -394,10 +406,10 @@ def _names_set_parameter(
         return False
     if _has_subscript(ref):
         return False
-    # Name lookup reparents a symbol that it registers before the symbol is flattened
-    if resolved.parent_instance is ctx.flat_class:
+    flat = symbols.get(resolved.name)
+    if flat is None or resolved.name in ctx.early_names or resolved.name in ctx.placeholders:
         return True
-    value = resolved.value
+    value = flat.value
     return value is not None and not (isinstance(value, ast.Primary) and value.value is None)
 
 
@@ -1618,7 +1630,6 @@ def _resolve_name(
                 ctx.placeholders[flat_name] = symbol
                 binding_ctx = replace(ctx, flat_class=name_flat_class, name_flat_class=None)
                 _resolve_unflattened_binding(symbol, name, declaring_scope, binding_ctx)
-                ctx.placeholders[flat_name] = copy.copy(symbol)
         elif ctx.early_constant and is_symbol and _starts_in_instance(name, scope, ctx):
             # The class tree has only the default, so refer to the instance's symbol
             symbol.value = ast.ComponentRef(name=flat_name)
@@ -1645,9 +1656,8 @@ def _resolve_name(
     if is_symbol:
         symbol = cast(InstanceSymbol, element)
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
-        if (placeholder := ctx.placeholders.get(flat_name)) is not None:
-            symbol.value = placeholder.value
-        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
+        ctx.early_names.add(flat_name)
+        if in_model and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
             _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
