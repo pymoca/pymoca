@@ -68,6 +68,8 @@ class FlatteningContext:
     iteration_variables: frozenset[str] = frozenset()
     # Not-yet-flattened model symbols with resolved bindings, by flat name
     placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
+    # Flat names registered by name lookup before their symbol was flattened
+    early_names: set[str] = field(default_factory=set)
     # Inside an element whose constraining-clause modifiers are not applied
     constrained: bool = False
     # Resolving a not-yet-flattened constant, whose binding is kept only if it folds
@@ -213,6 +215,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        _drop_early_symbols(flat_class, flat_name, ctx.early_names)
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
@@ -327,6 +330,14 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
     _collect_and_resolve_equations(instance, prefix, ctx)
 
     # Steps 1.9, 2, and 3 are done outside the recursion in the caller
+
+
+def _drop_early_symbols(flat_class: InstanceClass, flat_name: str, early_names: set[str]) -> None:
+    """Drop early-registered symbols named flat_name or one of its members."""
+    member_prefix = flat_name + "."
+    for name in [n for n in early_names if n == flat_name or n.startswith(member_prefix)]:
+        flat_class.symbols.pop(name, None)
+        early_names.discard(name)
 
 
 def _apply_outer_variability(sym: InstanceSymbol, outer: str) -> None:
@@ -1615,6 +1626,7 @@ def _resolve_name(
     if is_symbol:
         symbol = cast(InstanceSymbol, element)
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
+        ctx.early_names.add(flat_name)
         if (placeholder := ctx.placeholders.get(flat_name)) is not None:
             symbol.value = placeholder.value
         elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
