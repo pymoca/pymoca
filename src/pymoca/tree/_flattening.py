@@ -1541,6 +1541,17 @@ def _instantiate_element(
         parent_instance = parent
 
     class_to_instantiate = element.parent if is_symbol else element
+    if isinstance(element, InstanceSymbol):
+        # Instantiating an unnamed extends alone drops the modifications of its extends clause
+        owner = element.parent_instance
+        while isinstance(owner, InstanceClass) and not owner.name:
+            owner = owner.parent_instance
+        if (
+            owner is not element.parent_instance
+            and isinstance(owner, InstanceClass)
+            and isinstance(owner.parent_instance, InstanceClass)
+        ):
+            class_to_instantiate, parent_instance = owner, owner.parent_instance
     assert class_to_instantiate is not None
     assert parent_instance is not None
     instance = _instantiate_class(
@@ -1554,7 +1565,10 @@ def _instantiate_element(
     )
 
     if is_symbol:
-        return cast(InstanceSymbol, instance.symbols[element.name])
+        assert element.name is not None
+        found = _find_name(instance, element.name, guard, replace(opts, search_parent=False))
+        assert isinstance(found, InstanceSymbol)
+        return found
     else:
         return instance
 
