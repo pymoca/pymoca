@@ -1852,6 +1852,9 @@ _MODIFIED_CHAIN = "Chain a(y = {1, 2, 3}, n = 3);"
         (_MODIFIED_CHAIN + " Real z[size(a.y, 1)];", "z", 3),
         ("In i;", "i.a.v", None),
         ("In i;", "i.b.v", 4),
+        ("Later o(q = 5);", "o.a.v", None),
+        ("Later o(q = 5);", "o.b.v", 5),
+        ("Later o(q = 5);", "o.u", 5),
         (
             "replaceable Consts a constrainedby Consts(n = 3); parameter Integer m = a.k;"
             " Real z[m];",
@@ -1904,6 +1907,9 @@ _MODIFIED_CHAIN = "Chain a(y = {1, 2, 3}, n = 3);"
         "flattened_reference_size_modified",
         "flattened_modifier_reference",
         "flattened_modifier_reference_modified",
+        "later_modifier_reference",
+        "later_modifier_reference_no_modifiers",
+        "later_reference_outside",
         "flattened_constant_reference",
         "flattened_constant_reference_modified",
         "flattened_reference_class_type",
@@ -1972,6 +1978,10 @@ def test_dimension_under_constraining_modifiers(component, name, expected):
         model In
             replaceable Cmp c constrainedby Cmp(k = 7); Cmp d(k = 4); Arr a(n = c.k); Arr b(n = d.k);
         end In;
+        model Later
+            replaceable Arr a(n = p) constrainedby Arr(n = 3); Arr b(n = p); Real u[p];
+            parameter Integer p = q; parameter Integer q = 2;
+        end Later;
         model Consts constant Integer n = 1; constant Integer k = n + 1; end Consts;
         model MidK replaceable Consts a; parameter Integer m = a.k; Real u[m]; end MidK;
         model PK parameter Integer k = 1; end PK;

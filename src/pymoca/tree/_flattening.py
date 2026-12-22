@@ -70,8 +70,6 @@ class FlatteningContext:
     placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
     # Flat names registered by name lookup before their symbol was flattened
     early_names: set[str] = field(default_factory=set)
-    # Inside an element whose constraining-clause modifiers are not applied
-    constrained: bool = False
     # Resolving a not-yet-flattened constant, whose binding is kept only if it folds
     early_constant: bool = False
 
@@ -203,6 +201,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
     # 3 Process transitions in the flattened tree (TODO)
 
     flat_class = ctx.flat_class
+    constrained = _within_constraining_modifiers(instance)
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
@@ -230,7 +229,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
         )
         flat_symbol.constrained = (
             flat_symbol.constrained
-            or ctx.constrained
+            or constrained
             or (flat_name != prefix and not has_literal_dims and _within_bound_record(symbol))
         )
         # Strip input/output prefixes from nested symbols — these are
@@ -276,12 +275,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
             # 1.6 Recursively "handle" non-simple types
             symbols_before_recursive = set(flat_class.symbols.keys())
             assert isinstance(flat_symbol.type, InstanceClass)
-            constrained = (
-                ctx.constrained
-                or _has_constraining_modifiers(symbol)
-                or _has_constraining_modifiers(flat_symbol.type)
-            )
-            _flatten_into(flat_symbol.type, flat_name, replace(ctx, constrained=constrained))
+            _flatten_into(flat_symbol.type, flat_name, ctx)
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
             # Always propagate (including scalar [[None]]) to preserve nesting depth
@@ -1562,7 +1556,7 @@ def _resolve_name(
         )
     else:
         element = found
-    constrained = ctx.constrained or _within_constraining_modifiers(element)
+    constrained = _within_constraining_modifiers(element)
 
     # Deduplication against name_flat_class.symbols is intentionally skipped: entries
     # there may have been registered by _flatten_into's direct path without updating
@@ -1722,8 +1716,7 @@ def _resolve_unflattened_binding(
             update_parent_instance=False,
         )
         declared = cast(InstanceSymbol, instantiated)
-    constrained = ctx.constrained or _within_constraining_modifiers(declared)
-    if constrained or _in_nested_package(declared):
+    if _within_constraining_modifiers(declared) or _in_nested_package(declared):
         # Names in the binding would resolve to unmodified defaults, so keep only a literal
         symbol.type = declared.type
         if (literal := _get_constant_value(symbol)) is not None:
