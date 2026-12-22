@@ -598,8 +598,10 @@ class EnumerationLiteral(Symbol):
 
 
 def is_enumeration(obj: Any) -> bool:
-    """Return True if *obj* is a Modelica enumeration type class (or instance)."""
-    return getattr(obj, "enumeration", False)
+    """Return True if *obj* is a Modelica enumeration type class (or instance) or extends one."""
+    return getattr(obj, "enumeration", False) or any(
+        is_enumeration(extends) for extends in getattr(obj, "extends", [])
+    )
 
 
 class ComponentClause(Node):

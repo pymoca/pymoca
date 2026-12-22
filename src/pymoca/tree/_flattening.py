@@ -34,7 +34,7 @@ from ._instantiation import (
     instantiate,
 )
 from ._listener import TreeListener, TreeWalker, logger
-from ._name_lookup import _find_name, _parse_str_or_ref
+from ._name_lookup import _find_name
 from .instance import (
     InstanceClass,
     InstanceElement,
@@ -1622,12 +1622,21 @@ def _within_bound_record(symbol: InstanceSymbol) -> bool:
 
 def _in_nested_package(element: InstanceElement) -> bool:
     """Return whether element is declared in a package or other class nested in a class."""
-    node = element.parent_instance
+    owner = node = element.parent_instance
     depth = 0
+    in_replacement = False
     while isinstance(node, InstanceClass):
-        depth += bool(node.name)  # unnamed extends are not nested classes
+        # Unnamed extends are not nested classes, but an unnamed replacement type is a level
+        in_replacement = not node.name and isinstance(node.parent_instance, InstanceSymbol)
+        depth += bool(node.name) or in_replacement
         node = node.parent_instance
-    return depth > 1
+    if depth != 2 or not in_replacement or not isinstance(owner, InstanceClass) or owner.name:
+        return depth >= 2
+    # Medium.nX is inherited (unnamed owner) from a class with only packages around it
+    enclosing = owner.ast_ref.parent if owner.ast_ref else None
+    while isinstance(enclosing, ast.Class) and enclosing.type in ("package", ""):
+        enclosing = enclosing.parent
+    return enclosing is not None
 
 
 def _resolve_unflattened_binding(
@@ -1641,7 +1650,7 @@ def _resolve_unflattened_binding(
     The declaration is looked up in declaring_scope because a re-instantiated scope lacks
     its outer modifications.
     """
-    declared = _find_declaration(
+    declared = _find_name(
         declaring_scope,
         name,
         ctx.guard,
@@ -1653,26 +1662,6 @@ def _resolve_unflattened_binding(
         early = copy.copy(declared)
         _resolve_modifications(early, ctx)
         symbol.value = _scalar_to_primary(early.value)
-
-
-def _find_declaration(
-    scope: InstanceClass,
-    name: str | ast.ComponentRef,
-    guard: RecursionGuard,
-    opts: LookupOptions,
-) -> ast.Class | ast.Symbol | None:
-    """Find name in scope, taking members of a redeclared component from its replacement."""
-    head, rest = _parse_str_or_ref(name)
-    found = _find_name(scope, head, guard, opts)
-    while rest and found is not None:
-        if isinstance(found, InstanceSymbol) and found.redeclared_by is not None:
-            # The replacement is the first extends and shadows the replaced class's elements
-            replacement = cast(InstanceClass, cast(InstanceClass, found.type).extends[0])
-            return _find_declaration(replacement, rest, guard, replace(opts, search_parent=False))
-        part, _, rest = ast.partition_name(rest)
-        head = f"{head}.{part}"
-        found = _find_name(scope, head, guard, opts)
-    return found
 
 
 def _instantiate_element(
@@ -1841,6 +1830,11 @@ def _to_ast_value(val):
     return val
 
 
+def _type_name(type_class: InstanceClass) -> str:
+    """Name of type_class, whose own name is blank if it replaces a redeclared component's type."""
+    return type_class.name or type_class.ast_ref.name  # type: ignore[union-attr]
+
+
 def _instance_to_ast_symbol(isym: InstanceSymbol) -> ast.Symbol:
     """Convert an InstanceSymbol to a plain ast.Symbol for TreeWalker compatibility."""
     sym = ast.Symbol()
@@ -1865,7 +1859,7 @@ def _instance_to_ast_symbol(isym: InstanceSymbol) -> ast.Symbol:
         setattr(sym, attr, _to_ast_value(getattr(isym, attr)))
     # Normalize type to ComponentRef for TreeWalker compatibility
     if isinstance(sym.type, InstanceClass):
-        sym.type = ast.ComponentRef(name=sym.type.name)
+        sym.type = ast.ComponentRef(name=_type_name(sym.type))
     return sym
 
 
@@ -1920,7 +1914,7 @@ def _add_connector_symbols(
             # Create a stub symbol for this connector
             stub = ast.Symbol()
             stub.name = full_name
-            stub.type = ast.ComponentRef(name=sym.type.name)
+            stub.type = ast.ComponentRef(name=_type_name(sym.type))
             stub.prefixes = list(sym.prefixes)
             stub.comment = sym.comment
             # Flatten the connector type to get its variables
