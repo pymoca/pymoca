@@ -626,11 +626,13 @@ def test_redeclared_component_keeps_sibling_modifications(first):
 def test_redeclared_component_member_references(kind, prefix, replacement, first):
     """References to members of a redeclared component name the component (MLS 5.6.2)."""
     declaration = f"replaceable {prefix} Generic per;"
-    uses = """
+    # size() of an array declared later is not folded
+    uses = f"""
         parameter Real p = per.g;
         Use u(x = per.g);
         Real s(start = per.g);
-        Real a[per.n];"""
+        Real a[per.n];
+        Real b[{"size(per.v, 1)" if first else 2}];"""
     text = f"""
     package P
         {kind} Generic
@@ -647,13 +649,14 @@ def test_redeclared_component_member_references(kind, prefix, replacement, first
     flat = _flatten_inline(text, "P.M")
     assert set(flat.symbols) == {
         *("h.per.g", "h.per.n", "h.per.v"),
-        *("h.p", "h.u.x", "h.s", "h.a"),
+        *("h.p", "h.u.x", "h.s", "h.a", "h.b"),
     }
     assert flat.symbols["h.per.g"].value == 9
     assert flat.symbols["h.p"].value.name == "h.per.g"
     assert flat.symbols["h.u.x"].value.name == "h.per.g"
     assert flat.symbols["h.s"].start.name == "h.per.g"
     assert flat.symbols["h.a"].dimensions[-1][0].value == 3
+    assert flat.symbols["h.b"].dimensions[-1][0].value == 2
 
     model = casadi_generator.generate(parser.parse(text), "P.M")
     assert {"h.per.g", "h.p", "h.u.x"} <= {v.symbol.name() for v in model.parameters}
@@ -795,18 +798,20 @@ def test_redeclared_enumeration_component_type_name():
     assert type_names == {"h.e": "E2", "k.e": "F", "d.e": "E1"}
 
 
+@pytest.mark.parametrize("binding", ["nS", "size(names, 1)"])
 @pytest.mark.parametrize("medium, size", [("Air", 2), ("Moist", 3)])
-def test_redeclared_component_dimension_uses_replacement_package(medium, size):
+def test_redeclared_component_dimension_uses_replacement_package(medium, size, binding):
     """A dimension the replaced class inherits uses the replacement's package."""
     flat = _flatten_inline(
         f"""
     package V
         package PM
+            constant String names[:] = {{"a"}};
             constant Integer nS = 1;
-            constant Integer nX = nS;
+            constant Integer nX = {binding};
         end PM;
-        package Air extends PM(nS = 2); end Air;
-        package Moist extends PM(nS = 3); end Moist;
+        package Air extends PM(nS = 2, names = {{"w", "a"}}); end Air;
+        package Moist extends PM(nS = 3, names = {{"w", "a", "c"}}); end Moist;
         partial model Base replaceable package Medium = PM; Real X[Medium.nX]; end Base;
         partial model PartialVol extends Base; Real q; end PartialVol;
         model Vol extends PartialVol; equation q = Medium.nX; end Vol;
