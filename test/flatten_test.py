@@ -1226,8 +1226,30 @@ def test_package_constant_outer_modification():
     end P;""",
         "P.Top",
     )
-    assert _dim(flat, "a") == 1
-    assert all(_dim(flat, name) != 1 for name in "bcd")
+    assert [_dim(flat, name) for name in "abc"] == [1, 3, 4]
+    assert _dim(flat, "d") != 1
+
+
+def test_package_constant_literal_expression_modification():
+    """A package constant modified to an expression of literals takes its folded value."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer c = 1; constant Integer d = 1; end PM;
+        package Q extends PM(c = -2, d = 2 * 3); end Q;
+        package R extends PM(d = c + 1); end R;
+        model Top
+            Real x[Q.d]; Real w[R.d]; parameter Integer p = Q.c; Real y;
+        equation
+            y = Q.c;
+        end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "x") == 6
+    assert _dim(flat, "w") != 1
+    assert flat.symbols["p"].value == -2
+    assert flat.equations[0].right.value == -2
 
 
 def test_redeclared_package_constant_literal_expression_modification():
@@ -1288,10 +1310,17 @@ def test_package_constant_bound_to_modified_constant(packages):
     assert _dim(flat, "m.y") != 1
 
 
-def test_redeclared_package_constant_flat_name():
-    """A constant of a redeclared package keeps its flat name through the package."""
+@pytest.mark.parametrize(
+    "medium, modification",
+    [
+        ("replaceable package Medium = PartialMedium;", "(redeclare package Medium = R134a)"),
+        ("package Medium = R134a;", ""),
+    ],
+)
+def test_package_constant_through_extends(medium, modification):
+    """A constant inherited by a package keeps its flat name."""
     flat = _flatten_inline(
-        """
+        f"""
     package Lib
         partial package PartialMedium
             constant Integer nS = 1;
@@ -1301,16 +1330,17 @@ def test_redeclared_package_constant_flat_name():
         end PartialMedium;
         package R134a extends PartialMedium(nS = 2); end R134a;
         partial model PartialTest
-            replaceable package Medium = PartialMedium;
+            {medium}
             parameter Real T_start = Medium.T_default;
             parameter Real X_start[Medium.nX];
         end PartialTest;
-        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+        model Ex extends PartialTest{modification}; end Ex;
     end Lib;""",
         "Lib.Ex",
     )
     assert "Medium.nX" in flat.symbols
     assert not any(".PartialMedium." in name for name in flat.symbols)
+    assert flat.symbols["T_start"].value.name == "Medium.T_default"
 
 
 def test_dimension_parameter_binding_cycle():
