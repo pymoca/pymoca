@@ -2064,8 +2064,8 @@ _CONSTRAINED_TABLE = "replaceable Table a constrainedby Table(redeclare paramete
         ("PK c(k = 5); Real y[c.k];", "y", 5),
         ("extends MidK(redeclare replaceable Consts a constrainedby Consts(n = 3));", "u", 4),
         ("extends MidK(a(n = 5));", "u", 6),
-        (_CONSTRAINED_TABLE, "a.y", None),
-        (_CONSTRAINED_TABLE, "a.z", None),
+        (_CONSTRAINED_TABLE, "a.y", 5),
+        (_CONSTRAINED_TABLE, "a.z", 4),
         ("Table a;", "a.y", 2),
         ("Table a;", "a.z", 3),
     ],
@@ -2198,11 +2198,7 @@ def test_dimension_under_constraining_modifiers(component, name, expected):
     end N;""",
         "N.M",
     )
-    if expected is None:
-        # The dimensions that a component redeclaration states are not applied yet
-        assert not isinstance(_dim(flat, name), int)
-    else:
-        assert _dim(flat, name) == expected
+    assert _dim(flat, name) == expected
 
 
 @pytest.mark.parametrize(
@@ -2330,28 +2326,324 @@ def test_dimension_size_of_component_array(decls, expected):
 
 
 @pytest.mark.parametrize(
-    "component",
+    "redeclare, dims, size",
     [
-        "Before a(redeclare parameter Real t[3, 2]);",
-        "After a(redeclare parameter Real t[3, 2]);",
-        "Member a(redeclare Row p[3]);",
+        ("Real t[3, 2] = {{0, 1}, {1, 2}, {2, 3}}", [3, 2], 3),
+        ("Real t[:, :] = {{0, 1}, {1, 2}, {2, 3}}", None, 3),
+        ("Len t[3, 2] = {{0, 1}, {1, 2}, {2, 3}}", [3, 2], 3),
+        ("Real t[m, 2] = {{0, 1}, {1, 2}, {2, 3}}", [3, 2], 3),
+        ("Real t[2, m] = {{0, 1, 2}, {1, 2, 3}}", [2, 3], 2),
+        ("Len t[m, 2] = {{0, 1}, {1, 2}, {2, 3}}", [3, 2], 3),
+        ("E t[m, 2] = {{E.a, E.b}, {E.b, E.a}, {E.a, E.a}}", [3, 2], 3),
+        ("Real t = {{4, 5}}", [1, 2], 1),
     ],
-    ids=["before", "after", "component"],
 )
-def test_dimension_size_of_resized_array(component):
-    """size() of an array redeclared with another size never folds to the replaced size."""
+@pytest.mark.parametrize(
+    "use, prefix",
+    [
+        ("extends Table({});", ""),
+        ("Table tab({});", "tab."),
+        ("extends Mid({});", ""),
+    ],
+)
+def test_dimension_size_of_redeclared_array(use, prefix, redeclare, dims, size):
+    """size() of a redeclared parameter array uses the dimensions of the redeclaration."""
+    element = redeclare.split()[0]
+    declared = "E t[1, 2] = {{E.a, E.b}}" if element == "E" else "Real t[1, 2] = {{0, 0}}"
     flat = _flatten_inline(
         f"""
-    package P
-        model Before replaceable parameter Real t[1, 2]; Real y[size(t, 1)]; end Before;
-        model After Real y[size(t, 1)]; replaceable parameter Real t[1, 2]; end After;
-        model Row parameter Real r[2]; end Row;
-        model Member replaceable Row p[1]; Real y[size(p.r, 1)]; end Member;
-        model M {component} end M;
-    end P;""",
-        "P.M",
+    type Len = Real(unit = "m");
+    type E = enumeration(a, b);
+    model Table
+        replaceable parameter {declared};
+        parameter Integer n = size(t, 1);
+        Real y[size(t, 1)];
+        Real z[n];
+    end Table;
+    model Mid extends Table; end Mid;
+    model M
+        parameter Integer m = 3;
+        {use.format("redeclare parameter " + redeclare)}
+    end M;""",
+        "M",
     )
-    assert isinstance(size := _dim(flat, "a.y"), ast.Node) or size == 3
+    if dims is not None:
+        assert [dim.value for dim in flat.symbols[prefix + "t"].dimensions[-1]] == dims
+    for name in ("y", "z"):
+        assert _dim(flat, prefix + name) == size
+
+
+@pytest.mark.parametrize(
+    "model, sizes",
+    [
+        ("extends Table(redeclare parameter Real t[3, 2] = {{0, 1}, {1, 2}, {2, 3}});", {"": 3}),
+        ("extends Table(redeclare parameter Real t[:, 2] = {{0, 1}, {1, 2}, {2, 3}});", {"": 3}),
+        ("extends Mid(redeclare parameter Real t[3, 2] = {{0, 1}, {1, 2}, {2, 3}});", {"": 3}),
+        ("extends Table(redeclare parameter Real t[m, 2]); parameter Integer m = 3;", {"": 3}),
+        ("Table tab(redeclare parameter Real t[m + 1, 2]); parameter Integer m = 3;", {"tab.": 4}),
+        ("Sized x; Sized x2(redeclare parameter Real t[4, 2]);", {"x.": 3, "x2.": 4}),
+        # The size named k is that of Named, not of the model
+        ("Named a(k = 4); Named b; parameter Integer k = 9;", {"a.": 4, "b.": 3}),
+    ],
+)
+def test_dimension_size_of_array_redeclared_after_use(model, sizes):
+    """size() in a declaration before the redeclared array uses the new dimensions."""
+    flat = _flatten_inline(
+        f"""
+    model Table
+        parameter Integer n = size(t, 1);
+        Real y[size(t, 1)];
+        Real z[n];
+        Real w[n + 1];
+        replaceable parameter Real t[1, 2] = {{{{0, 0}}}};
+    end Table;
+    model Base replaceable parameter Real t[1, 2] = {{{{0, 0}}}}; end Base;
+    model Mid
+        extends Base;
+        parameter Integer n = size(t, 1);
+        Real y[size(t, 1)];
+        Real z[n];
+        Real w[n + 1];
+    end Mid;
+    model Sized extends Table(redeclare replaceable parameter Real t[3, 2]); end Sized;
+    model Named
+        parameter Integer k = 3;
+        extends Table(redeclare parameter Real t[k, 2]);
+    end Named;
+    model M {model} end M;""",
+        "M",
+    )
+    for prefix, size in sizes.items():
+        assert [_dim(flat, prefix + name) for name in "yzw"] == [size, size, size + 1]
+
+
+@pytest.mark.parametrize("size_first", [True, False])
+@pytest.mark.parametrize("type_name", ["Real", "Len"])
+@pytest.mark.parametrize(
+    "redeclare, sizes",
+    [
+        # The record binding is not applied, so r.n is unknown
+        ("t[r.n, 2]", {"y": None, "z": None, "c": 2}),
+        ("t[n, 2]", {"y": None, "z": None, "c": 2}),
+        ("t[m, 2]", {"y": 3, "z": 4, "c": 2}),
+        (
+            "t[:, 2] = {{0, 1}, {1, 2}, {2, 3}} constrainedby Real(min = 0)",
+            {"y": 3, "z": 4},
+        ),
+    ],
+)
+def test_dimension_size_of_redeclared_array_with_unknown_size(
+    redeclare, sizes, type_name, size_first
+):
+    """size() of a redeclared array does not fold from the binding that is replaced."""
+    table = f"replaceable parameter {type_name} t[1, 1] = {{{{0}}}};"
+    uses = """
+        parameter Integer k = size(t, 1);
+        Real y[size(t, 1)];
+        Real z[k + 1];
+        Real c[size(t, 2)];"""
+    flat = _flatten_inline(
+        f"""
+    type Len = Real(unit = "m");
+    record R parameter Integer n = 3; end R;
+    model Table {uses + table if size_first else table + uses} end Table;
+    model M
+        parameter R r = R(n = 5);
+        parameter Integer n;
+        parameter Integer m = 3;
+        extends Table(redeclare replaceable parameter {type_name} {redeclare});
+    end M;""",
+        "M",
+    )
+    for name, size in sizes.items():
+        dim = flat.symbols[name].dimensions[0][0]
+        assert (dim.value if isinstance(dim, ast.Primary) else None) == size
+
+
+@pytest.mark.parametrize(
+    "model, sizes",
+    [
+        ("extends B; Real y[size(t, 1)]; Real z[k + 1];", {"y": 3, "z": 4}),
+        (
+            "Real y[size(t, 1)]; Real z[k + 1]; parameter Real t[m + 1] = {1, 2, 3};",
+            {"y": 3, "z": 4},
+        ),
+        ("parameter Integer u; parameter Real t[u] = {1, 2, 3}; Real y[size(t, 1)];", {"y": 3}),
+    ],
+)
+def test_dimension_size_of_array_with_unresolved_size(model, sizes):
+    """size() uses the binding when the declared size is not known at that point."""
+    flat = _flatten_inline(
+        f"""
+    model B parameter Integer n = 3; parameter Real t[n] = {{1, 2, 3}}; end B;
+    model M
+        parameter Integer m = 2;
+        parameter Integer k = size(t, 1);
+        {model}
+    end M;""",
+        "M",
+    )
+    assert {name: _dim(flat, name) for name in sizes} == sizes
+
+
+@pytest.mark.parametrize("element", ["Real", "E"])
+@pytest.mark.parametrize("instantiate", [tree.instantiate, tree.flatten_class])
+def test_walk_redeclared_array(instantiate, element):
+    """Walking a class with redeclared dimensions does not follow their scope."""
+    ast_tree = parser.parse(
+        f"""
+    type E = enumeration(a, b);
+    model Tab replaceable parameter {element} t[1, 2]; end Tab;
+    model M parameter Integer k = 2; Tab c(redeclare parameter {element} t[k, 2]); end M;"""
+    )
+    tree.TreeWalker().walk(tree.TreeListener(), instantiate(ast_tree, "M"))
+
+
+@pytest.mark.parametrize("outer, size", [("t = {{4, 5}, {6, 7}, {8, 9}}", 3), ("t[1, 2]", 1)])
+def test_dimension_size_of_twice_redeclared_array(outer, size):
+    """The outermost redeclaration that states dimensions decides them."""
+    flat = _flatten_inline(
+        f"""
+    model Table replaceable parameter Real t[2, 2]; Real y[size(t, 1)]; end Table;
+    model Mid extends Table(redeclare replaceable parameter Real t[3, 2]); end Mid;
+    model M extends Mid(redeclare parameter Real {outer}); end M;""",
+        "M",
+    )
+    assert [dim.value for dim in flat.symbols["t"].dimensions[0]] == [size, 2]
+    assert _dim(flat, "y") == size
+
+
+@pytest.mark.parametrize("size, outer", [("3", 3), ("k", 5), ("k + 1", 6)])
+def test_dimension_in_redeclared_component_array(size, outer):
+    """Dimensions inside a redeclared array of components fold for any size of the array."""
+    flat = _flatten_inline(
+        f"""
+    model P parameter Integer n = 1; Real v[n]; parameter Real w[4]; Real u[size(w, 1)]; end P;
+    model Base replaceable P p[2]; end Base;
+    model M parameter Integer k = 5; Base b(redeclare P p[{size}](each n = 7)); end M;""",
+        "M",
+    )
+    assert _dim(flat, "b.p.v", 1) == outer
+    assert (_dim(flat, "b.p.v"), _dim(flat, "b.p.u")) == (7, 4)
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("Base b(redeclare P p[k + 1]); parameter Integer k = 5;", {"b": 6}),
+        ("extends Base(redeclare P p[k]); parameter Integer k = 5;", {"": 5}),
+        # Both the replaced and the new size are named n, in different scopes
+        (
+            "parameter Integer n = 6; Base b(redeclare P p[n]);"
+            " Base c(n = 3, redeclare P p[n + 1]);",
+            {"b": 6, "c": 7},
+        ),
+        ("Mid a(k = 7); Mid c;", {"a.b": 7, "c.b": 5}),
+        ("Mid a(b(redeclare P p[j])); parameter Integer j = 8;", {"a.b": 8}),
+    ],
+)
+def test_dimension_scope_of_redeclared_component_array(model, expected):
+    """Names in the dimensions of a redeclaration are looked up where it is written."""
+    flat = _flatten_inline(
+        f"""
+    model P parameter Real w[4]; end P;
+    model Base
+        parameter Integer n = 2;
+        replaceable P p[n];
+        Real y[size(p.w, 1)];
+        Real z[size(p.w, 2)];
+    end Base;
+    model Mid parameter Integer k = 5; Base b(redeclare replaceable P p[k]); end Mid;
+    model M {model} end M;""",
+        "M",
+    )
+    for path, size in expected.items():
+        prefix = path + "." if path else ""
+        assert [d[0].value for d in flat.symbols[prefix + "p.w"].dimensions[-2:]] == [size, 4]
+        assert (_dim(flat, prefix + "y"), _dim(flat, prefix + "z")) == (size, 4)
+
+
+@pytest.mark.parametrize("size, extra", [("k", 0), ("k + 1", 1)])
+def test_dimension_of_redeclaration_in_local_short_class(size, extra):
+    """A name in a short class redeclaration belongs to the enclosing component (MLS 4.5.1)."""
+    flat = _flatten_inline(
+        f"""
+    model Tab replaceable parameter Real t[1, 2]; Real y[size(t, 1)]; end Tab;
+    model Cell parameter Real c[4]; end Cell;
+    model Grp replaceable Cell p[1]; end Grp;
+    model Outer
+        parameter Integer k = 3;
+        model T = Tab(redeclare parameter Real t[{size}, 2]);
+        model G = Grp(redeclare Cell p[{size}]);
+        T a;
+        G g;
+    end Outer;
+    model M parameter Integer k = 20; Outer b(k = 5); Outer c(k = 7); end M;""",
+        "M",
+    )
+    for name, k in (("b", 5), ("c", 7)):
+        assert [dim.value for dim in flat.symbols[name + ".a.t"].dimensions[-1]] == [k + extra, 2]
+        assert _dim(flat, name + ".a.y") == k + extra
+        assert [d[0].value for d in flat.symbols[name + ".g.p.c"].dimensions[-2:]] == [k + extra, 4]
+
+
+@pytest.mark.parametrize(
+    "model, name, expected",
+    [
+        ("Tab c(redeclare parameter Real t[Lib.k]);", "c.t", 3),
+        ("Tab c(redeclare parameter Real t[Lib.PM.nX]);", "c.t", 2),
+        # The model's own nq is not the nq of the package that has the redeclaration
+        ("parameter Integer nq = 3; Lib.PM.Q c;", "c.t", 2),
+    ],
+)
+def test_dimension_of_redeclaration_using_package_constant(model, name, expected):
+    """A package constant in the dimensions of a redeclaration folds to its value."""
+    flat = _flatten_inline(
+        f"""
+    model Tab replaceable parameter Real t[7]; end Tab;
+    package Lib
+        constant Integer k = 3;
+        package PM
+            constant Integer nX = 2;
+            constant Integer nq = 2;
+            model Q = Tab(redeclare parameter Real t[nq]);
+        end PM;
+    end Lib;
+    model M {model} end M;""",
+        "M",
+    )
+    assert _dim(flat, name) == expected
+
+
+@pytest.mark.parametrize("size, expected", [("k", 5), ("k + 1", 6)])
+def test_dimension_of_redeclaration_using_modified_constant(size, expected):
+    """A redeclared size never folds from the default of a modified constant."""
+    flat = _flatten_inline(
+        f"""
+    model Tab replaceable parameter Real t[1, 2]; end Tab;
+    model Outer
+        constant Integer k = 3;
+        model L extends Tab(redeclare parameter Real t[{size}, 2]); end L;
+        L a;
+    end Outer;
+    model M Outer c(k = 5); end M;""",
+        "M",
+    )
+    dim = _dim(flat, "c.a.t")
+    assert isinstance(dim, ast.Node) or dim == expected
+
+
+def test_dimension_of_redeclaration_using_bound_record():
+    """A redeclared size does not fold from the record default that a binding replaces."""
+    flat = _flatten_inline(
+        """
+    record R parameter Integer n = 3; end R;
+    model P parameter Real w[4]; end P;
+    model Base replaceable P p[2]; Real y[size(p.w, 1)]; end Base;
+    model M parameter R r = R(n = 5); Base b(redeclare P p[r.n + 1]); end M;""",
+        "M",
+    )
+    assert _dim(flat, "b.y") not in (2, 4)
 
 
 def test_dimension_size_of_symbolic_component_axis():
