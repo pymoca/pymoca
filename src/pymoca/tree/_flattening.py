@@ -1788,19 +1788,18 @@ def _builtin_leaf_symbol(type_class) -> InstanceSymbol | None:
 
 
 def _find_builtin_value_modification(type_class) -> ast.Primary | None:
-    """Find a "value" modification on the builtin leaf of type_class, if any."""
+    """Fold the outermost "value" modification on the builtin leaf of type_class to a literal."""
     builtin_sym = _builtin_leaf_symbol(type_class)
     if builtin_sym is None:
         return None
-    for arg in builtin_sym.modification_environment.arguments:
+    for arg in reversed(builtin_sym.modification_environment.arguments):
         if (
             isinstance(arg.value, ast.ElementModification)
             and arg.value.component.name == "value"
             and arg.value.modifications
         ):
             mod_val = arg.value.modifications[0]
-            if isinstance(mod_val, ast.Primary):
-                return mod_val
+            return _fold_flat_value(mod_val, cast(InstanceClass, ast.Class()), set())
     return None
 
 

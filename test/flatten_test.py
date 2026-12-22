@@ -1095,6 +1095,29 @@ def test_dimension_constant_of_modified_outer_package():
         assert isinstance(dim := _dim(flat, name), ast.Node) or dim == size
 
 
+def test_package_constant_attribute_modification():
+    """A modified max or start attribute is never taken as the value of a package constant."""
+    flat = _flatten_inline(
+        """
+    package P
+        type Temperature = Real(start = 7);
+        type Count = Integer(min = 0);
+        package PM
+            constant Integer u(max = 9);
+            constant Temperature T(start = 288);
+            constant Count q(max = 8) = 3;
+        end PM;
+        package A extends PM(q(max = 5)); end A;
+        model Top Real w[A.u]; Real x[A.q]; parameter Real p = A.T; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "x") == 3
+    assert not isinstance(_dim(flat, "w"), int)
+    p_value = flat.symbols["p"].value
+    assert getattr(p_value, "value", p_value) != 288
+
+
 def test_package_constant_name_after_dimension():
     """A package constant keeps its flat name after a dimension uses the package."""
     flat = _flatten_inline(
@@ -1187,6 +1210,82 @@ def test_constant_bound_to_modified_constant(plain, expected):
     assert flat.symbols["p.x"].dimensions[1][0].value == expected
     (equation,) = [e for e in flat.equations if e.left.name == "p.y"]
     assert equation.right.value == expected
+
+
+def test_package_constant_outer_modification():
+    """A package constant takes its outermost modification, never an overridden default."""
+    flat = _flatten_inline(
+        """
+    package P
+        constant Integer k = 5;
+        package Q constant Integer n = 1; end Q;
+        package Q2 extends Q(n = 3); end Q2;
+        package Q3 extends Q2(n = 4); end Q3;
+        package Q4 extends Q(n = k); end Q4;
+        model Top Real a[Q.n]; Real b[Q2.n]; Real c[Q3.n]; Real d[Q4.n]; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "a") == 1
+    assert all(_dim(flat, name) != 1 for name in "bcd")
+
+
+def test_redeclared_package_constant_literal_expression_modification():
+    """A constant of a redeclared package takes the folded value of a literal expression."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer c = 1; constant Integer d = 1; end PM;
+        package Q extends PM(c = -2, d = 2 * 3); end Q;
+        model V
+            replaceable package Medium = PM;
+            Real x[Medium.d]; parameter Integer p = Medium.c; Real y;
+        equation
+            y = Medium.c;
+        end V;
+        model Top V v(redeclare package Medium = Q); end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "v.x") == 6
+    assert flat.symbols["v.p"].value == -2
+    assert flat.equations[0].right.value == -2
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [
+        """
+        package PM
+            package Inner constant Integer nS = 1; end Inner;
+            replaceable package Sub = Inner;
+            constant Integer nX = Sub.nS;
+        end PM;
+        package Inner2 extends PM.Inner(nS = 2); end Inner2;
+        package Two extends PM(redeclare package Sub = Inner2); end Two;""",
+        """
+        package Inner constant Integer nS = 1; end Inner;
+        package Inner2 extends Inner(nS = 2); end Inner2;
+        package Two constant Integer nX = Inner2.nS; end Two;""",
+        """
+        constant Integer k = 3;
+        package Inner constant Integer nS = 1; end Inner;
+        package Inner2 extends Inner(nS = k); end Inner2;
+        package Two constant Integer nX = Inner2.nS; end Two;""",
+    ],
+)
+def test_package_constant_bound_to_modified_constant(packages):
+    """A package constant bound to a modified constant of another package never takes its default."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        {packages}
+        model M replaceable package Medium = Two; Real y[Medium.nX]; end M;
+        model Top M m; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "m.y") != 1
 
 
 def test_redeclared_package_constant_flat_name():
