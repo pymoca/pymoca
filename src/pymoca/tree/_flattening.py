@@ -1577,7 +1577,7 @@ _VALUE_ATTRS = (
 
 
 def _find_builtin_value_modification(type_class) -> ast.Primary | None:
-    """Find a "value" modification on the builtin leaf of type_class, if any.
+    """Fold the outermost "value" modification on the builtin leaf of type_class to a literal.
 
     For a symbol typed directly as a builtin, the leaf is type_class's own
     same-named synthetic member. For a type that is itself an alias one or more
@@ -1591,15 +1591,14 @@ def _find_builtin_value_modification(type_class) -> ast.Primary | None:
     if ast_name in InstanceTree.BUILTIN_TYPES:
         builtin_sym = type_class.symbols.get(ast_name)
         if isinstance(builtin_sym, InstanceSymbol):
-            for arg in builtin_sym.modification_environment.arguments:
+            for arg in reversed(builtin_sym.modification_environment.arguments):
                 if (
                     isinstance(arg.value, ast.ElementModification)
                     and arg.value.component.name == "value"
                     and arg.value.modifications
                 ):
                     mod_val = arg.value.modifications[0]
-                    if isinstance(mod_val, ast.Primary):
-                        return mod_val
+                    return _fold_flat_value(mod_val, cast(InstanceClass, ast.Class()), set())
     for ext in type_class.extends:
         found = _find_builtin_value_modification(ext)
         if found is not None:

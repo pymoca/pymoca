@@ -376,9 +376,6 @@ _FLATTEN_WIP = {
     "ModelicaCompliance.Inheritance.Flattening.ReplacedBaseClass": (
         "Value check WIP: extends through redeclared base class"
     ),
-    "ModelicaCompliance.Modification.Flattening.Complicated": (
-        "Value check WIP: nested modification scope resolution (d1.c.b.x)"
-    ),
 }
 for _model, _reason in _FLATTEN_WIP.items():
     KNOWN_FAILURES[_model] = _reason
