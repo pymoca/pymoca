@@ -403,11 +403,9 @@ warnings should be given in any case. We do not do any of this currently.
 - Only `replaceable` elements may be redeclared
 - `redeclare` without `replaceable` is an error (stricter than OpenModelica)
 - Plug-compatibility checks (MLS Ch.6) deferred
-- Builtin-typed redeclares (`redeclare Real x = 4.0`) assign the redeclare class
-  directly as the symbol type rather than mutating the resolved builtin's `extends`.
-  Builtin types are re-instantiated from `ast_ref` on every reference, so any mutation
-  to the resolved type's state would be wiped on the next instantiation. Carrying the
-  modifications on the redeclare class itself replays them on every fresh instance.
+- Component redeclares (`redeclare V1 vol`, `redeclare Real x = 4.0`) assign the redeclare
+  class directly as the symbol type, so the replaced class is not instantiated. Class
+  redeclares insert it as the first `extends` of the replaced class.
 
 ### Multiple Top-Level Classes Allowed
 

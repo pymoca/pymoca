@@ -13,8 +13,10 @@ import copy
 import math
 import operator
 import sys
-from collections import OrderedDict
-from dataclasses import dataclass, replace
+from collections import ChainMap, OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from itertools import takewhile
 from typing import TypeVar, cast, overload
 
 import numpy as np
@@ -23,6 +25,7 @@ from . import (
     FlatteningError,
     InstantiationError,
     LookupOptions,
+    ModelicaError,
     ModelicaSemanticError,
     NameLookupError,
     RecursionGuard,
@@ -30,11 +33,12 @@ from . import (
 from ._instantiation import (
     _VARIABILITY_ORDER,
     _get_lexical_parent_instance,
+    _has_constraining_modifiers,
     _instantiate_class,
     instantiate,
 )
 from ._listener import TreeListener, TreeWalker, logger
-from ._name_lookup import _find_name
+from ._name_lookup import _find_name, _find_simple_name, _parse_str_or_ref
 from .instance import (
     InstanceClass,
     InstanceElement,
@@ -42,6 +46,7 @@ from .instance import (
     InstanceTree,
     InstantiationState,
     element_instance_name_tuple,
+    element_path_within,
 )
 from .. import ast
 
@@ -56,9 +61,17 @@ class FlatteningContext:
     flat_class: InstanceClass
     guard: RecursionGuard
     opts: LookupOptions
+    # Fully instantiated unnamed extends scopes, by their partial instance
+    full_extends: dict[InstanceClass, InstanceClass] = field(default_factory=dict)
     name_flat_class: InstanceClass | None = None
     prefix: str | None = None
     iteration_variables: frozenset[str] = frozenset()
+    # Not-yet-flattened model symbols with resolved bindings, by flat name
+    placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
+    # Flat names registered by name lookup before their symbol was flattened
+    early_names: set[str] = field(default_factory=set)
+    # Resolving a not-yet-flattened constant, whose binding is kept only if it folds
+    early_constant: bool = False
 
 
 def flatten_instance(
@@ -122,7 +135,6 @@ def _flatten_instance(
     *,
     guard: RecursionGuard | None = None,
     opts: LookupOptions | None = None,
-    prefix: str = "",
 ) -> None:
     """Flatten an instance class
 
@@ -131,13 +143,22 @@ def _flatten_instance(
         are accumulated directly into ``flat_class.functions``
     :param guard: Cycle detection state shared across a single operation
     :param opts: Name lookup options (instantiate_in_place, search flags, etc.)
-    :param prefix: The prefix for the current instance
     :return: None
 
     The passed instance may be updated by fully instantiating elements as needed.
     We allow the top-level flattened instance to retain connectors so that we can
     flatten a set of components and connect them together later.
     """
+    ctx = FlatteningContext(
+        flat_class=flat_class,
+        guard=guard if guard is not None else RecursionGuard(),
+        opts=opts if opts is not None else LookupOptions(),
+    )
+    _flatten_into(instance, "", ctx)
+
+
+def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) -> None:
+    """Flatten an instance into ``ctx.flat_class`` with its symbols named under ``prefix``."""
     # Outline of spec 3.5 section 5.6.2 *Generation of the flat equation system*.
     # "Simple Type" below means Integer, Real, Boolean, String, enumeration, Clock,
     # or External Object.
@@ -179,11 +200,8 @@ def _flatten_instance(
     #
     # 3 Process transitions in the flattened tree (TODO)
 
-    if guard is None:
-        guard = RecursionGuard()
-    if opts is None:
-        opts = LookupOptions()
-    ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
+    flat_class = ctx.flat_class
+    constrained = _within_constraining_modifiers(instance)
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
@@ -196,12 +214,24 @@ def _flatten_instance(
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        _drop_early_symbols(flat_class, flat_name, ctx.early_names)
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
         # so make fresh inner lists to avoid corrupting the shared parsed AST.
         if flat_symbol.dimensions:
             flat_symbol.dimensions = [list(dl) for dl in flat_symbol.dimensions]
+        # Dimensions must not fold from the record class default that a record binding replaces
+        has_literal_dims = all(
+            isinstance(dim, ast.Primary) and dim.value is not None
+            for dims in flat_symbol.dimensions
+            for dim in dims
+        )
+        flat_symbol.constrained = (
+            flat_symbol.constrained
+            or constrained
+            or (flat_name != prefix and not has_literal_dims and _within_bound_record(symbol))
+        )
         # Strip input/output prefixes from nested symbols — these are
         # connector-local causality markers (MLS 9.1.1) and should not
         # propagate to the parent model's flattened namespace.
@@ -231,7 +261,7 @@ def _flatten_instance(
         _evaluate_conditional_declarations(flat_symbol, flat_class)
 
         # 1.3 Resolve dimensions, including enclosing instances
-        _resolve_dimensions(flat_symbol, instance, ctx)
+        _resolve_dimensions(flat_symbol, instance, prefix, ctx)
 
         # 1.4 Resolve modifications of value attributes of simple types and records
         # 1.5 Resolve modifications of other attributes of simple types
@@ -245,13 +275,7 @@ def _flatten_instance(
             # 1.6 Recursively "handle" non-simple types
             symbols_before_recursive = set(flat_class.symbols.keys())
             assert isinstance(flat_symbol.type, InstanceClass)
-            _flatten_instance(
-                flat_symbol.type,
-                flat_class,
-                guard=guard,
-                opts=opts,
-                prefix=flat_name,
-            )
+            _flatten_into(flat_symbol.type, flat_name, ctx)
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
             # Always propagate (including scalar [[None]]) to preserve nesting depth
@@ -266,7 +290,9 @@ def _flatten_instance(
             for sym_name in new_sym_names:
                 if sym_name == flat_name:
                     # A collapsed builtin leaf has no array-ness of its own
-                    flat_class.symbols[sym_name].dimensions = outer_dims
+                    leaf = cast(InstanceSymbol, flat_class.symbols[sym_name])
+                    leaf.dimensions = outer_dims
+                    leaf.constrained |= flat_symbol.constrained
                 elif sym_name.startswith(flat_name_prefix):
                     sym = flat_class.symbols[sym_name]
                     sym.dimensions = outer_dims + sym.dimensions
@@ -292,18 +318,20 @@ def _flatten_instance(
     for extends in instance.extends:  # type: ignore[attr-defined]
         if not isinstance(extends, InstanceClass):
             continue
-        _flatten_instance(
-            extends,
-            flat_class,
-            guard=guard,
-            opts=opts,
-            prefix=prefix,
-        )
+        _flatten_into(extends, prefix, ctx)
 
     # 1.7 Resolve references in equations and algorithms
     _collect_and_resolve_equations(instance, prefix, ctx)
 
     # Steps 1.9, 2, and 3 are done outside the recursion in the caller
+
+
+def _drop_early_symbols(flat_class: InstanceClass, flat_name: str, early_names: set[str]) -> None:
+    """Drop early-registered symbols named flat_name or one of its members."""
+    member_prefix = flat_name + "."
+    for name in [n for n in early_names if n == flat_name or n.startswith(member_prefix)]:
+        flat_class.symbols.pop(name, None)
+        early_names.discard(name)
 
 
 def _apply_outer_variability(sym: InstanceSymbol, outer: str) -> None:
@@ -323,6 +351,7 @@ def _evaluate_conditional_declarations(symbol: InstanceSymbol, parent: ast.Class
 def _resolve_dimensions(
     symbol: InstanceSymbol,
     instance: InstanceClass,
+    prefix: str,
     ctx: FlatteningContext,
 ) -> None:
     """Resolve parametric array dimensions to concrete integers.
@@ -330,6 +359,7 @@ def _resolve_dimensions(
     Each element in symbol.dimensions is a list of dimension specifiers.
     ComponentRef and Expression elements are resolved to Primary(value=int(...)).
     """
+    symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
     for dim_list in symbol.dimensions:
         for i, elem in enumerate(dim_list):
             if isinstance(elem, ast.Primary) or isinstance(elem, ast.Slice):
@@ -338,16 +368,10 @@ def _resolve_dimensions(
                 # Dimension refs are always declared in the same class (instance);
                 # no base-vs-derived asymmetry, so name_flat_class is not needed.
                 resolved = _resolve_name(elem, instance, ctx)
-                if isinstance(resolved, InstanceSymbol):
-                    val = resolved.value
-                    if isinstance(val, ast.Primary):
-                        val = val.value
-                    if not isinstance(val, (int, float)):
-                        const_val = _get_constant_value(resolved)
-                        if isinstance(const_val, ast.Primary):
-                            val = const_val.value
-                    if isinstance(val, (int, float)):
-                        dim_list[i] = ast.Primary(value=int(val))
+                if isinstance(resolved, InstanceSymbol) and not resolved.constrained:
+                    folded = _fold_flat_value(resolved.value, symbols, {resolved.name}, prefix)
+                    if isinstance(folded, ast.Primary) and isinstance(folded.value, (int, float)):
+                        dim_list[i] = ast.Primary(value=int(folded.value))
             elif isinstance(elem, ast.Expression):
                 try:
                     result = _resolve_expression(elem, instance, ctx)
@@ -359,6 +383,11 @@ def _resolve_dimensions(
                     FlatteningError,
                 ):
                     result = None
+                if not isinstance(result, (int, float)):
+                    # Operands bound to other parameters fold through their flat values
+                    flat_elem = _flatten_expression_crefs(elem, instance, ctx)
+                    folded = _fold_flat_value(flat_elem, symbols, set(), prefix)
+                    result = folded.value if folded is not None else None
                 if isinstance(result, (int, float)):
                     dim_list[i] = ast.Primary(value=int(result))
 
@@ -380,10 +409,9 @@ def _resolve_modifications(
         # Enum types have no value-attribute modifications to inherit from the type class
         modification_environment = symbol.modification_environment  # type: ignore[union-attr]
     else:
-        assert symbol.type.name is not None
-        modification_environment = cast(
-            InstanceSymbol, symbol.type.symbols[symbol.type.name]
-        ).modification_environment
+        leaf = _builtin_leaf_symbol(symbol.type)
+        assert leaf is not None, f"{symbol.name} is not of simple type"
+        modification_environment = leaf.modification_environment
 
     for arg in modification_environment.arguments:
         assert isinstance(arg.value, ast.ElementModification)
@@ -402,7 +430,7 @@ def _resolve_modification_attribute(
     # simple-type variables into equations. Here we only set the resolved value on the
     # symbol (`setattr` below). `_generate_value_equations` emits equations in a second
     # pass after all recursion completes because a value expression may reference a
-    # not-yet-processed symbol and each `_flatten_instance` recursion can mutate
+    # not-yet-processed symbol and each `_flatten_into` recursion can mutate
     # `flat_class.symbols`.
     mod = cast(ast.ElementModification, arg.value)
     value = mod.modifications[0]
@@ -443,28 +471,18 @@ def _resolve_modification_attribute(
                 value = const_val.value
     elif isinstance(value, (ast.Array, ast.Expression, ast.ForArray)):
         # Discover function calls so the function flattening pass emits them.
-        func_resolver = _FunctionCallResolver(mod_scope, ctx.flat_class.functions)
-        walker = TreeWalker()
-        walker.walk(func_resolver, value)
+        value = copy.deepcopy(value)
+        TreeWalker().walk(_FunctionCallResolver(mod_scope, ctx.flat_class.functions), value)
     expr_scope = arg.scope if isinstance(arg.scope, InstanceClass) else symbol.parent_instance
     expr_flat_class = symbol.parent_instance
     if (
-        isinstance(value, ast.Array)
+        isinstance(value, (ast.Array, ast.ForArray))
         and isinstance(expr_scope, InstanceClass)
         and isinstance(expr_flat_class, InstanceClass)
     ):
         # Elements resolve in the scope where the modification appears (MLS 7.2.4).
         expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = copy.deepcopy(value)
-        _rewrite_operand_list(value.values, expr_scope, expr_ctx)
-    elif (
-        isinstance(value, ast.ForArray)
-        and isinstance(expr_scope, InstanceClass)
-        and isinstance(expr_flat_class, InstanceClass)
-    ):
-        # Resolve names in the scope of the modification
-        expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = _rewrite_operand(copy.deepcopy(value), expr_scope, expr_ctx)
+        value = _rewrite_operand(value, expr_scope, expr_ctx)
     if isinstance(value, ast.Expression):
         if isinstance(expr_scope, InstanceClass) and isinstance(expr_flat_class, InstanceClass):
             expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
@@ -591,6 +609,9 @@ def _flatten_expression_crefs(
     resolved in scope and renamed relative to name_flat_class (MLS §5.6.2 point B).
     Operands that cannot be resolved are left unchanged.
     """
+    if ctx.name_flat_class is None:
+        # Naming relative to flat_class itself would register premature flat symbols
+        ctx = replace(ctx, name_flat_class=ctx.flat_class)
     result = copy.deepcopy(expr)
     _rewrite_operand_list(result.operands, scope, ctx)
     return result
@@ -1197,7 +1218,9 @@ def _get_parameter_value_from_chain(isym: InstanceSymbol) -> ast.Primary | None:
         return None
 
 
-def _resolve_param_ref(name: str, flat_class: InstanceClass, seen: set[str]) -> ast.Primary | None:
+def _resolve_param_ref(
+    name: str, symbols: Mapping[str, ast.Symbol], seen: set[str], prefix: str = ""
+) -> ast.Primary | None:
     """Resolve a flat parameter/constant name to its literal value, following chains
 
     Returns None when the chain is unresolvable or cyclic
@@ -1205,15 +1228,18 @@ def _resolve_param_ref(name: str, flat_class: InstanceClass, seen: set[str]) -> 
     if name in seen:
         return None
     seen = seen | {name}
-    flat_sym = flat_class.symbols.get(name)
-    if flat_sym is None:
+    flat_sym = symbols.get(name)
+    if flat_sym is None or getattr(flat_sym, "constrained", False):
         return None
-    return _fold_flat_value(flat_sym.value, flat_class, seen)
+    return _fold_flat_value(flat_sym.value, symbols, seen, prefix)
 
 
-def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Primary | None:
+def _fold_flat_value(
+    value, symbols: Mapping[str, ast.Symbol], seen: set[str], prefix: str = ""
+) -> ast.Primary | None:
     """Fold an already-flattened value to an ast.Primary literal if possible
 
+    Symbols under the components of prefix still lack the dimensions of those components.
     Return None if any operand is unresolvable (e.g. references a non-constant variable
     or an unsupported operator).
     """
@@ -1223,14 +1249,14 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
         return value
     if isinstance(value, (int, float, bool, str)):
         return ast.Primary(value=value)
-    if isinstance(value, InstanceSymbol):
-        return _resolve_param_ref(value.name, flat_class, seen)
-    if isinstance(value, ast.ComponentRef) and not value.child:
-        return _resolve_param_ref(value.name, flat_class, seen)
+    if isinstance(value, InstanceSymbol) or isinstance(value, ast.ComponentRef) and not value.child:
+        return _resolve_param_ref(value.name, symbols, seen, prefix)
+    if isinstance(value, ast.Expression) and str(value.operator) == "size":
+        return _fold_flat_size(value, symbols, seen, prefix)
     if isinstance(value, ast.Expression):
         folded_operands: list[ast.Primary] = []
         for operand in value.operands:
-            folded_operand = _fold_flat_value(operand, flat_class, seen)
+            folded_operand = _fold_flat_value(operand, symbols, seen, prefix)
             if folded_operand is None:
                 return None
             folded_operands.append(folded_operand)
@@ -1251,6 +1277,72 @@ def _fold_flat_value(value, flat_class: InstanceClass, seen: set[str]) -> ast.Pr
     return None
 
 
+def _fold_flat_size(
+    call: ast.Expression, symbols: Mapping[str, ast.Symbol], seen: set[str], prefix: str = ""
+) -> ast.Primary | None:
+    """Fold size(a, i) of a flat array parameter or constant to an ast.Primary literal"""
+    if len(call.operands) != 2:
+        return None
+    array, index = call.operands
+    if not isinstance(array, ast.ComponentRef) or array.child or _has_subscript(array):
+        return None
+    folded_index = _fold_flat_value(index, symbols, seen, prefix)
+    sym = symbols.get(array.name)
+    if folded_index is None or not isinstance(folded_index.value, int) or sym is None:
+        return None
+    if getattr(sym, "constrained", False):
+        return None
+    if not {"parameter", "constant"} & set(sym.prefixes):
+        return None
+    levels = [_array_dims(dims) for dims in (sym.dimensions or [[]])]
+    segments = array.name.split(".")
+    shared = takewhile(lambda pair: pair[0] == pair[1], zip(segments, prefix.split(".")))
+    pending = len(list(shared))
+    # An unflattened symbol or a class segment such as Medium lacks a dimension level per name
+    if len(array.indices) > 1 and not len(array.indices) <= len(levels) == len(segments) - pending:
+        return None
+    # A flat reference keeps one index list per name level written at the reference site
+    visible_outer = [dim for dims in levels[-len(array.indices) : -1] for dim in dims]
+    i = folded_index.value
+    visible = visible_outer + levels[-1]
+    if not 1 <= i <= len(visible):
+        return None
+    dim = visible[i - 1]
+    if isinstance(dim, ast.Primary) and isinstance(dim.value, int):
+        return dim
+    if i <= len(visible_outer):
+        return None
+    i -= len(visible_outer)
+    if array.name in seen:
+        return None
+    # A colon dimension takes its size from the binding (MLS 10.1)
+    shape = _literal_shape(sym.value, symbols, seen | {array.name}, prefix)
+    # The parser stores a one-row matrix [a, b] as flat as the vector {a, b}
+    if shape is None or len(shape) != len(levels[-1]):
+        return None
+    return ast.Primary(value=shape[i - 1])
+
+
+def _literal_shape(
+    value: object, symbols: Mapping[str, ast.Symbol], seen: set[str], prefix: str = ""
+) -> list[int] | None:
+    """Return the shape of a rectangular array literal with scalar leaves, else None"""
+    if not isinstance(value, ast.Array):
+        # An array-valued leaf such as c in [c; c] leaves the shape unknown
+        return [] if _fold_flat_value(value, symbols, seen, prefix) is not None else None
+    shapes = [_literal_shape(v, symbols, seen, prefix) for v in value.values]
+    first = shapes[0] if shapes else None
+    # Array elements of a matrix row are concatenated along the second axis (MLS 10.4.2.1)
+    if first is None or any(s != first for s in shapes) or (value.bracket_row and first):
+        return None
+    return [len(shapes), *first]
+
+
+def _array_dims(dims: list) -> list:
+    """Drop the placeholder that marks a scalar level from a list of dimensions."""
+    return [dim for dim in dims if not (isinstance(dim, ast.Primary) and dim.value is None)]
+
+
 def _evaluate_parameter_values(flat_class: InstanceClass) -> None:
     """Fold parameter and constant symbol values to ast.Primary
 
@@ -1260,7 +1352,7 @@ def _evaluate_parameter_values(flat_class: InstanceClass) -> None:
     for sym in flat_class.symbols.values():
         if not (_FOLD_PREFIXES & set(sym.prefixes)):
             continue
-        folded = _fold_flat_value(sym.value, flat_class, set())
+        folded = _fold_flat_value(sym.value, flat_class.symbols, set())
         if folded is not None:
             sym.value = folded
 
@@ -1356,11 +1448,9 @@ def _flat_name_from_scope(
     scope_class = scope.ast_ref
     if not isinstance(scope_class, ast.Class):
         return None
-    element_tuple = element_instance_name_tuple(element)
-    scope_tuple = element_instance_name_tuple(scope)
-    if element_tuple[: len(scope_tuple)] != scope_tuple:
+    relative = element_path_within(element, scope)
+    if relative is None:
         return None
-    relative = element_tuple[len(scope_tuple) :]
     current: InstanceElement | None = context
     while current is not None:
         if isinstance(current, InstanceClass) and _class_lineage_contains(current, scope_class):
@@ -1398,7 +1488,7 @@ def _resolve_name(
     pass.
     """
 
-    # Implements points A-C of the MLS 5.6.2 outline in _flatten_instance: resolve the
+    # Implements points A-C of the MLS 5.6.2 outline in _flatten_into: resolve the
     # reference to the real instance, rename it to the global unique dot-separated
     # identifier, instantiating classes and symbols as needed along the way.
 
@@ -1423,18 +1513,24 @@ def _resolve_name(
             )
 
     # Step C: Fully instantiate the scope class if needed.
-    # Unnamed extends (name='') must NOT be cached to avoid collision when a class
-    # has multiple unnamed extends — two different extends would share the same key.
+    # Unnamed extends (name='') must NOT be cached in their parent to avoid collision when
+    # a class has multiple unnamed extends, so they are memoized per flatten instead.
     # Named scopes are cached (update_parent_instance=True) for performance.
+    declaring_scope = scope
     if scope.instantiation_state < InstantiationState.FULL:
-        scope = _instantiate_class(
-            scope,
-            ast.ClassModification(),
-            scope.parent_instance,  # type: ignore[arg-type]
-            guard=ctx.guard,
-            opts=ctx.opts,
-            update_parent_instance=bool(scope.name),
-        )
+        full = ctx.full_extends.get(scope)
+        if full is None:
+            full = _instantiate_class(
+                scope,
+                ast.ClassModification(),
+                scope.parent_instance,  # type: ignore[arg-type]
+                guard=ctx.guard,
+                opts=ctx.opts,
+                update_parent_instance=bool(scope.name),
+            )
+            if not scope.name:
+                ctx.full_extends[scope] = full
+        scope = full
 
     found = _find_name(
         scope,
@@ -1460,16 +1556,17 @@ def _resolve_name(
         )
     else:
         element = found
+    constrained = _within_constraining_modifiers(element)
 
     # Deduplication against name_flat_class.symbols is intentionally skipped: entries
-    # there may have been registered by _flatten_instance's direct path without updating
+    # there may have been registered by _flatten_into's direct path without updating
     # parent_instance, so returning them would give the wrong parent for
     # modification-value clones.  Multiple modifications referencing the same symbol
     # will receive distinct clones — safe as long as consumers key off the name string
     # rather than object identity (which is the current convention).
     if (name_flat_class := ctx.name_flat_class) is not None:
-        root_tuple = tuple(ast.split_name(name_flat_class.full_instance_name))
-        if element_instance_name_tuple(element)[: len(root_tuple)] == root_tuple:
+        relative = element_path_within(element, name_flat_class)
+        if relative is not None:
             flat_name = _flatten_name(element, name_flat_class.full_instance_name)
         else:
             # element was found through the class tree so rebuild the flat name
@@ -1480,6 +1577,26 @@ def _resolve_name(
         element.name = flat_name
         element.parent_instance = name_flat_class
         element.parent = name_flat_class
+        symbol = cast(InstanceSymbol, element)
+        if is_symbol and relative is not None and {"parameter", "constant"} & set(symbol.prefixes):
+            # The clone's scope lacks outer modifications, so take the modified binding
+            symbols = ChainMap(name_flat_class.symbols, ctx.placeholders)
+            registered = None if constrained else symbols.get(flat_name)
+            if registered is not None:
+                if not getattr(registered, "constrained", False):
+                    symbol.value = _scalar_to_primary(registered.value)
+                    if "constant" in symbol.prefixes:
+                        # An unfolded constant falls back to the default in its type
+                        symbol.type = registered.type
+            else:
+                # Registering first stops a cyclic binding
+                ctx.placeholders[flat_name] = symbol
+                binding_ctx = replace(ctx, flat_class=name_flat_class, name_flat_class=None)
+                _resolve_unflattened_binding(symbol, name, declaring_scope, binding_ctx)
+                ctx.placeholders[flat_name] = copy.copy(symbol)
+        elif ctx.early_constant and is_symbol and _starts_in_instance(name, scope, ctx):
+            # The class tree has only the default, so refer to the instance's symbol
+            symbol.value = ast.ComponentRef(name=flat_name)
         return cast(InstanceClass | InstanceSymbol, element)
 
     flat_class = ctx.flat_class
@@ -1491,6 +1608,8 @@ def _resolve_name(
     elif flat_name in flat_class.classes:
         return cast(InstanceClass | InstanceSymbol, flat_class.classes[flat_name])
 
+    in_model = element_path_within(element, flat_class) is not None
+
     # Make copy so we can flatten name without changing originals.
     # Reparent under flat_class so full_instance_name / full_name reflect
     # the flat path (flat_name already encodes the ancestor components).
@@ -1499,16 +1618,131 @@ def _resolve_name(
     element.parent_instance = flat_class
     element.parent = flat_class
     if is_symbol:
-        # Composite lookup skips the flatten walk, so back-fill the declared literal
         symbol = cast(InstanceSymbol, element)
-        const_val = _get_constant_value(symbol)
-        if const_val is not None:
-            symbol.value = const_val
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
+        ctx.early_names.add(flat_name)
+        if (placeholder := ctx.placeholders.get(flat_name)) is not None:
+            symbol.value = placeholder.value
+        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
+            # Not flattened yet (declared later or inherited): resolve the binding as the
+            # flattening pass will. Registering first stops a cyclic binding.
+            _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
+        elif (const_val := _get_constant_value(symbol)) is not None:
+            symbol.value = const_val
     else:
         flat_class.classes[flat_name] = cast(InstanceClass, element)  # type: ignore[assignment]
 
     return cast(InstanceClass | InstanceSymbol, element)
+
+
+def _starts_in_instance(
+    name: str | ast.ComponentRef, scope: InstanceClass, ctx: FlatteningContext
+) -> bool:
+    """Return whether the first part of name is declared in a class other than a package."""
+    first, _ = _parse_str_or_ref(name)
+    if not first:
+        return False  # Global name
+    found = _find_simple_name(scope, first, ctx.guard, LookupOptions(instantiate_in_place=False))
+    owner = found.parent if found is not None else None
+    return isinstance(owner, ast.Class) and owner.type not in ("package", "")
+
+
+def _within_constraining_modifiers(element: InstanceElement) -> bool:
+    """Return whether element or an enclosing instance has constraining-clause modifiers."""
+    node: InstanceElement | None = element
+    while node is not None:
+        if _has_constraining_modifiers(node):
+            return True
+        node = getattr(node, "parent_instance", None)
+    return False
+
+
+def _within_bound_record(symbol: InstanceSymbol) -> bool:
+    """Return whether symbol is in a record component whose binding is not applied to it."""
+    node: InstanceElement | None = symbol.parent_instance
+    while node is not None:
+        if isinstance(node, InstanceSymbol) and any(
+            isinstance(arg.value, ast.ElementModification) and arg.value.component.name == "value"
+            for arg in node.modification_environment.arguments
+        ):
+            return True
+        node = getattr(node, "parent_instance", None)
+    return False
+
+
+def _in_nested_package(element: InstanceElement) -> bool:
+    """Return whether element is declared in a package or other class nested in a class."""
+    owner = node = element.parent_instance
+    depth = 0
+    while isinstance(node, InstanceClass):
+        # Unnamed extends are not nested classes, but an unnamed replacement type is a level
+        depth += bool(node.name) or isinstance(node.parent_instance, InstanceSymbol)
+        node = node.parent_instance
+    if depth != 2 or not isinstance(owner, InstanceClass) or owner.name:
+        return depth >= 2
+    # Medium.nX is inherited (unnamed owner) from a class with only packages around it
+    enclosing = owner.ast_ref.parent if owner.ast_ref else None
+    while isinstance(enclosing, ast.Class) and enclosing.type in ("package", ""):
+        enclosing = enclosing.parent
+    return enclosing is not None
+
+
+def _resolve_unflattened_binding(
+    symbol: InstanceSymbol,
+    name: str | ast.ComponentRef,
+    declaring_scope: InstanceClass,
+    ctx: FlatteningContext,
+) -> None:
+    """Set the value of a placeholder for a model symbol from its modified declaration.
+
+    The declaration is looked up in declaring_scope because a re-instantiated scope lacks
+    its outer modifications.
+    """
+    declared = _find_name(
+        declaring_scope,
+        name,
+        ctx.guard,
+        LookupOptions(instantiate_in_place=ctx.opts.instantiate_in_place),
+    )
+    if not isinstance(declared, InstanceSymbol):
+        return
+    if declared.instantiation_state < InstantiationState.FULL:
+        instantiated = _instantiate_element(
+            declared,
+            declaring_scope,
+            ast.ClassModification(),
+            guard=ctx.guard,
+            opts=ctx.opts,
+            update_parent_instance=False,
+        )
+        declared = cast(InstanceSymbol, instantiated)
+    if _within_constraining_modifiers(declared) or _in_nested_package(declared):
+        # Names in the binding would resolve to unmodified defaults, so keep only a literal
+        symbol.type = declared.type
+        if (literal := _get_constant_value(symbol)) is not None:
+            symbol.value = literal
+        return
+    if _within_bound_record(declared):
+        return
+    if "constant" in symbol.prefixes:
+        # An unfolded constant falls back to the default in its type
+        symbol.type = declared.type
+        ctx = replace(ctx, early_constant=True)
+    if ast.is_enumeration(declared.type) or _builtin_leaf_symbol(declared.type) is not None:
+        early = copy.copy(declared)
+        try:
+            _resolve_modifications(early, ctx)
+        except ModelicaError:
+            return  # Re-instantiating a scope can reject valid nested modifications
+        value = early.value
+        # Only literals are kept: names in the binding need not be flat symbol names
+        symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
+        prefix = symbol.name.rpartition(".")[0]
+        folded = _fold_flat_value(value, symbols, {symbol.name}, prefix)
+        if folded is not None:
+            symbol.value = folded
+        elif _literal_shape(value, symbols, {symbol.name}, prefix) is not None:
+            symbol.value = value
 
 
 def _instantiate_element(
@@ -1552,6 +1786,17 @@ def _instantiate_element(
         parent_instance = parent
 
     class_to_instantiate = element.parent if is_symbol else element
+    if isinstance(element, InstanceSymbol):
+        # Instantiating an unnamed extends alone drops the modifications of its extends clause
+        owner = element.parent_instance
+        while isinstance(owner, InstanceClass) and not owner.name:
+            owner = owner.parent_instance
+        if (
+            owner is not element.parent_instance
+            and isinstance(owner, InstanceClass)
+            and isinstance(owner.parent_instance, InstanceClass)
+        ):
+            class_to_instantiate, parent_instance = owner, owner.parent_instance
     assert class_to_instantiate is not None
     assert parent_instance is not None
     instance = _instantiate_class(
@@ -1565,7 +1810,10 @@ def _instantiate_element(
     )
 
     if is_symbol:
-        return cast(InstanceSymbol, instance.symbols[element.name])
+        assert element.name is not None
+        found = _find_name(instance, element.name, guard, replace(opts, search_parent=False))
+        assert isinstance(found, InstanceSymbol)
+        return found
     else:
         return instance
 
@@ -1587,8 +1835,8 @@ _VALUE_ATTRS = (
 )
 
 
-def _find_builtin_value_modification(type_class) -> ast.Primary | None:
-    """Find a "value" modification on the builtin leaf of type_class, if any.
+def _builtin_leaf_symbol(type_class) -> InstanceSymbol | None:
+    """Find the synthetic builtin member that carries the attributes of a simple type.
 
     For a symbol typed directly as a builtin, the leaf is type_class's own
     same-named synthetic member. For a type that is itself an alias one or more
@@ -1602,19 +1850,27 @@ def _find_builtin_value_modification(type_class) -> ast.Primary | None:
     if ast_name in InstanceTree.BUILTIN_TYPES:
         builtin_sym = type_class.symbols.get(ast_name)
         if isinstance(builtin_sym, InstanceSymbol):
-            for arg in builtin_sym.modification_environment.arguments:
-                if (
-                    isinstance(arg.value, ast.ElementModification)
-                    and arg.value.component.name == "value"
-                    and arg.value.modifications
-                ):
-                    mod_val = arg.value.modifications[0]
-                    if isinstance(mod_val, ast.Primary):
-                        return mod_val
+            return builtin_sym
     for ext in type_class.extends:
-        found = _find_builtin_value_modification(ext)
+        found = _builtin_leaf_symbol(ext)
         if found is not None:
             return found
+    return None
+
+
+def _find_builtin_value_modification(type_class) -> ast.Primary | None:
+    """Fold the outermost "value" modification on the builtin leaf of type_class to a literal."""
+    builtin_sym = _builtin_leaf_symbol(type_class)
+    if builtin_sym is None:
+        return None
+    for arg in reversed(builtin_sym.modification_environment.arguments):
+        if (
+            isinstance(arg.value, ast.ElementModification)
+            and arg.value.component.name == "value"
+            and arg.value.modifications
+        ):
+            mod_val = arg.value.modifications[0]
+            return _fold_flat_value(mod_val, {}, set())
     return None
 
 
@@ -1628,6 +1884,11 @@ def _get_constant_value(isym: InstanceSymbol):
     ):
         return isym.value
     return _find_builtin_value_modification(isym.type)
+
+
+def _scalar_to_primary(val):
+    """Wrap a raw Python scalar in an ast.Primary, leaving other values unchanged."""
+    return ast.Primary(value=val) if isinstance(val, (int, float, bool, str)) else val
 
 
 def _to_ast_value(val):
@@ -1648,6 +1909,11 @@ def _to_ast_value(val):
     if isinstance(val, (int, float, bool, str)) or val is None:
         return ast.Primary(value=val)
     return val
+
+
+def _type_name(type_class: InstanceClass) -> str:
+    """Name of type_class, whose own name is blank if it replaces a redeclared component's type."""
+    return type_class.name or type_class.ast_ref.name  # type: ignore[union-attr]
 
 
 def _instance_to_ast_symbol(isym: InstanceSymbol) -> ast.Symbol:
@@ -1674,7 +1940,7 @@ def _instance_to_ast_symbol(isym: InstanceSymbol) -> ast.Symbol:
         setattr(sym, attr, _to_ast_value(getattr(isym, attr)))
     # Normalize type to ComponentRef for TreeWalker compatibility
     if isinstance(sym.type, InstanceClass):
-        sym.type = ast.ComponentRef(name=sym.type.name)
+        sym.type = ast.ComponentRef(name=_type_name(sym.type))
     return sym
 
 
@@ -1729,7 +1995,7 @@ def _add_connector_symbols(
             # Create a stub symbol for this connector
             stub = ast.Symbol()
             stub.name = full_name
-            stub.type = ast.ComponentRef(name=sym.type.name)
+            stub.type = ast.ComponentRef(name=_type_name(sym.type))
             stub.prefixes = list(sym.prefixes)
             stub.comment = sym.comment
             # Flatten the connector type to get its variables

@@ -1041,7 +1041,7 @@ class ASTListener(ModelicaListener):
 
     def exitPrimary_expression_list(self, ctx: ModelicaParser.Primary_expression_listContext):
         rows = [
-            ast.Array(values=[self.ast[x] for x in expr_list.expression()])  # type: ignore[union-attr]
+            ast.Array(values=[self.ast[x] for x in expr_list.expression()], bracket_row=True)  # type: ignore[union-attr]
             for expr_list in ctx.expression_list()  # type: ignore[union-attr]
         ]
         self.ast[ctx] = rows[0] if len(rows) == 1 else ast.Array(values=rows)
@@ -1180,6 +1180,7 @@ class ASTListener(ModelicaListener):
         else:
             self.ast[ctx] = self.ast[ctx.class_elem]
         self.ast[ctx].replaceable = True
+        self._set_constraining_clause(self.ast[ctx], ctx.constraining_clause())
 
     def enterComponent_clause(self, ctx: ModelicaParser.Component_clauseContext):
         prefixes = ctx.type_prefix().getText().split(" ")  # type: ignore[union-attr]
@@ -1327,6 +1328,25 @@ class ASTListener(ModelicaListener):
         else:
             self.ast[ctx] = self.ast[ctx.short_class_definition()]
         self.ast[ctx].replaceable = True
+        self._set_constraining_clause(self.ast[ctx], ctx.constraining_clause())
+
+    def exitConstraining_clause(self, ctx: ModelicaParser.Constraining_clauseContext):
+        class_mod = ctx.class_modification()
+        self.ast[ctx] = ast.ConstrainingClause(
+            component=ast.ComponentRef.from_string(ctx.name().getText()),  # type: ignore[union-attr]
+            class_modification=self.ast[class_mod] if class_mod is not None else None,
+        )
+
+    def _set_constraining_clause(self, element, clause_ctx) -> None:
+        """Store a constraining clause on the replaceable class or component symbols."""
+        if clause_ctx is None:
+            return
+        clause = self.ast[clause_ctx]
+        if isinstance(element, ast.ComponentClause):
+            for sym in element.symbol_list:
+                sym.constraining_clause = clause
+        else:
+            element.constraining_clause = clause
 
     def exitElement_modification_or_replaceable(
         self, ctx: ModelicaParser.Element_modification_or_replaceableContext

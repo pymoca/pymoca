@@ -1077,6 +1077,54 @@ def test_parse_stepped_range():
     assert (slice_.start.value, slice_.step.value, slice_.stop.value) == (1, 2, 3)
 
 
+def test_constraining_clause_stored():
+    """A replaceable class or component keeps its constraining clause (MLS 7.3.2)."""
+    ast_tree = parser.parse(
+        """
+    model M
+        replaceable model HT = PHT constrainedby PHT(redeclare package Medium = Medium);
+        replaceable PTP a, b constrainedby PTP;
+        PTP c;
+        Pipe p(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));
+    end M;"""
+    )
+    m = ast_tree.classes["M"]
+    redeclared = m.symbols["p"].class_modification.arguments[0].value.constraining_clause
+    assert redeclared.class_modification.arguments[0].value.component.name == "nS"
+    ht = m.classes["HT"].constraining_clause
+    assert ht.component.name == "PHT"
+    assert ht.class_modification.arguments[0].value.name == "Medium"
+    assert m.classes["HT"].extends[0].class_modification.arguments == []
+    assert [m.symbols[n].constraining_clause.component.name for n in "ab"] == ["PTP", "PTP"]
+    assert m.symbols["a"].constraining_clause.class_modification is None
+    assert m.symbols["c"].constraining_clause is None
+
+
+def test_constraining_clause_not_walked():
+    """Tree walkers skip a constraining clause, whose modifiers are not applied yet."""
+
+    class Collector(tree.TreeListener):
+        def __init__(self):
+            super().__init__()
+            self.names = []
+
+        def enterComponentRef(self, node):
+            self.names.append(node.name)
+
+    ast_tree = parser.parse(
+        """
+    model M
+        replaceable model HT = PHT constrainedby CHT(n = n1);
+        replaceable PTP a constrainedby CTP(n = n2);
+        Pipe p(redeclare replaceable package Medium = PM constrainedby CM(nS = n3));
+    end M;"""
+    )
+    listener = Collector()
+    tree.TreeWalker().walk(listener, ast_tree)
+    assert {"PHT", "PTP", "Pipe", "PM"} <= set(listener.names)
+    assert not {"CHT", "CTP", "CM", "n1", "n2", "n3"} & set(listener.names)
+
+
 def test_subscripted_output_expression_list():
     """A parenthesized expression may be subscripted, as in (expr)[1] (MLS 3.7, A.2.7)."""
     ast_tree = parser.parse("model M Real x[2] = {1, 2}; Real y = (2 * x)[2]; end M;")

@@ -18,6 +18,7 @@ from conftest_parse import (
 from pymoca import ast
 from pymoca import parser
 from pymoca import tree
+from pymoca.tree import _flattening
 
 import pytest
 
@@ -891,6 +892,12 @@ def _flatten_inline(txt, model_name):
     return flat
 
 
+def _dim(flat, name, axis=-1):
+    """First size in a flat symbol's dimension list: its int if folded, else the expression."""
+    dim = flat.symbols[name].dimensions[axis][0]
+    return dim.value if isinstance(dim, ast.Primary) else dim
+
+
 def test_expression_evaluator_via_modifications_binary():
     """_resolve_modifications evaluates a binary literal expression and sets symbol value."""
     flat = _flatten_inline(
@@ -984,6 +991,1401 @@ def test_expression_evaluator_via_dimensions_componentref():
     assert dims[0][0].value == 4
 
 
+@pytest.mark.parametrize(
+    "plain, modification, expected",
+    [
+        ("Real x[n]; parameter Integer n = 2;", "", 2),
+        ("Real x[n]; parameter Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; parameter Integer n = 1 + 1;", "", 2),
+        ("extends Base; Real x[n];", "(n = 3)", 3),
+        ("extends Later;", "(n = 3)", 3),
+        ("Real x[n]; parameter Count n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 2;", "(n = 3)", 3),
+        ("Real x[n]; constant Integer n = 1 + 1;", "", 2),
+        ("extends BaseConstant; Real x[n];", "(n = 3)", 3),
+        ("parameter Integer n = 1; Real x[n];", "(n = k)", 3),
+        ("parameter Integer m = 2; parameter Integer n = m; Real x[n];", "(m = 3)", 3),
+        ("parameter Integer m = 2; parameter Integer n = m + 1; Real x[n];", "", 3),
+        ("parameter Integer m = 2; parameter Integer n = m; Real x[n + 1];", "", 3),
+        ("parameter Integer n = 1; Real x[n + 1];", "(n = k)", 4),
+        ("Real x[n]; parameter Integer n = 1;", "(n = k)", 3),
+        ("parameter Integer n = 1; C x[n];", "(n = k)", 3),
+        ("Real x[n]; parameter Integer n = m; parameter Integer m = 2;", "(m = 3)", 3),
+        ("Real x[n]; parameter Integer n = 2 * m; parameter Integer m = 2;", "(m = 3)", 6),
+        (
+            "Real x[n]; parameter Integer n = 2 * m; parameter Integer m = j + 1;"
+            " parameter Integer j = 1;",
+            "(j = k)",
+            8,
+        ),
+        ("parameter Integer n = 2 * m; Real x[n]; parameter Integer m = 2;", "(m = 3)", 6),
+        ("parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];", "", 2),
+        (
+            "parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); Real x[n];",
+            "(y = {1, 2, 3})",
+            3,
+        ),
+        ("parameter Real y[4] = ones(4); parameter Integer n = size(y, 1); Real x[n];", "", 4),
+        ("parameter Real y[:, :] = {{1, 2, 3}}; Real x[size(y, 2)];", "", 3),
+        ("parameter Real y[:] = {1, 2}; Real x[size(y, 1) + 1];", "", 3),
+        ("parameter Real y[:] = {1, 2}; parameter Integer n = size(y, 1); C x[n];", "", 2),
+    ],
+)
+def test_dimension_through_parameter(plain, modification, expected):
+    """A dimension reaching an integer through parameters or constants folds to it."""
+    flat = _flatten_inline(
+        f"""
+    type Count = Integer;
+    connector C Real e; flow Real f; end C;
+    model Base parameter Integer n = 2; end Base;
+    model BaseConstant constant Integer n = 2; end BaseConstant;
+    model Later Real x[n]; parameter Integer n = 2; end Later;
+    model Plain {plain} end Plain;
+    model M parameter Integer k = 3; Plain p{modification}; end M;""",
+        "M",
+    )
+    assert _dim(flat, next(name for name in flat.symbols if name.startswith("p.x")), 1) == expected
+
+
+def test_dimension_parameter_inherited_two_levels():
+    """A dimension through a parameter inherited two extends deep takes its modified value."""
+    flat = _flatten_inline(
+        """
+    record R parameter Integer n = 2; end R;
+    model Base0 parameter Integer j = 1; parameter R r(n = 3); end Base0;
+    model Base1 extends Base0; parameter Integer k = j; parameter Integer l = r.n; end Base1;
+    model Base1m extends Base0(j = 7); parameter Integer k = j; end Base1m;
+    model Sub extends Base1; Real x[k]; Real y[l]; end Sub;
+    model SubM extends Base1m; Real x[k]; end SubM;
+    model SubOuter extends Base1(j = 5); Real x[k]; end SubOuter;
+    model Sub1 extends Base0; parameter Integer l = r.n; Real y[l]; end Sub1;
+    model M
+        Sub a(j = 3, r(n = 5));
+        Sub b(r(n = 7));
+        Sub c;
+        SubM d;
+        SubM e(j = 2);
+        SubOuter f;
+        SubOuter g(j = 10);
+        Sub1 h(r(n = 5));
+    end M;""",
+        "M",
+    )
+    expected = {
+        "a.x": 3,
+        "a.y": 5,
+        "b.x": 1,
+        "b.y": 7,
+        "c.x": 1,
+        "c.y": 3,
+        "d.x": 7,
+        "e.x": 2,
+        "f.x": 5,
+        "g.x": 10,
+        "h.y": 5,
+    }
+    assert {name: _dim(flat, name) for name in expected} == expected
+
+
+def test_dimension_constant_of_modified_outer_package():
+    """A dimension through a modified package outside the model never folds to the default."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package Two extends PM(nS = 2); end Two;
+        package Three = PM(nS = 3);
+        model M Real z[Two.nX]; Real w[Three.nX]; end M;
+    end Lib;""",
+        "Lib.M",
+    )
+    for name, size in (("z", 2), ("w", 3)):
+        assert isinstance(dim := _dim(flat, name), ast.Node) or dim == size
+
+
+def test_package_constant_attribute_modification():
+    """A modified max or start attribute is never taken as the value of a package constant."""
+    flat = _flatten_inline(
+        """
+    package P
+        type Temperature = Real(start = 7);
+        type Count = Integer(min = 0);
+        package PM
+            constant Integer u(max = 9);
+            constant Temperature T(start = 288);
+            constant Count q(max = 8) = 3;
+        end PM;
+        package A extends PM(q(max = 5)); end A;
+        model Top Real w[A.u]; Real x[A.q]; parameter Real p = A.T; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "x") == 3
+    assert not isinstance(_dim(flat, "w"), int)
+    p_value = flat.symbols["p"].value
+    assert getattr(p_value, "value", p_value) != 288
+
+
+def test_package_constant_name_after_dimension():
+    """A package constant keeps its flat name after a dimension uses the package."""
+    flat = _flatten_inline(
+        """
+    package Lib
+        partial package PartialMedium
+            constant Integer nX = 1;
+            constant Real T_ref = 300;
+            constant Real T_default = T_ref;
+        end PartialMedium;
+        package R134a extends PartialMedium; end R134a;
+        partial model PartialTest
+            replaceable package Medium = PartialMedium;
+            parameter Real X_start[Medium.nX];
+            parameter Real T_start = Medium.T_default;
+        end PartialTest;
+        model Ex extends PartialTest(redeclare package Medium = R134a); end Ex;
+    end Lib;""",
+        "Lib.Ex",
+    )
+    assert flat.symbols["T_start"].value == 300
+    assert not any(".PartialMedium." in name for name in flat.symbols)
+
+
+@pytest.mark.parametrize("model", ["Derived", "Later"])
+def test_dimension_expression_keeps_operand_symbols(model):
+    """An expression dimension leaves its operands' prefixes, values and dimensions."""
+    flat = _flatten_inline(
+        """
+    type Count = Integer;
+    model P parameter Real y[4] = {1, 2, 3, 4}; end P;
+    model Base parameter Count n = 2; parameter Count m = 3; P p[3]; end Base;
+    model Derived
+        extends Base;
+        Real x[(n + 1) * m]; Real w[2 * (n + 1)]; Real z[size(p.y, 1) + 1];
+    end Derived;
+    model Later
+        Real x[(n + 1) * m]; Real w[2 * (n + 1)]; Real z[size(p.y, 1) + 1];
+        parameter Count n = 2; parameter Count m = 3; P p[3];
+    end Later;""",
+        model,
+    )
+    assert isinstance(x := _dim(flat, "x", 0), ast.Node) or x == 9
+    assert [[getattr(d, "value", d) for d in dl] for dl in flat.symbols["w"].dimensions] == [[6]]
+    assert [[getattr(d, "value", d) for d in dl] for dl in flat.symbols["p.y"].dimensions] == [
+        [3],
+        [4],
+    ]
+    assert isinstance(z := _dim(flat, "z", 0), ast.Node) or z == 4
+    assert {name: flat.symbols[name].prefixes for name in ("n", "m")} == {
+        "n": ["parameter"],
+        "m": ["parameter"],
+    }
+    assert flat.symbols["n"].value == 2
+    assert getattr(m := flat.symbols["m"].value, "value", m) == 3
+
+
+@pytest.mark.parametrize(
+    "plain, expected",
+    [
+        ("constant Integer m = 2; constant Integer n = m;", 3),
+        ("constant Integer n = m; constant Integer m = 2;", 3),
+        ("constant Integer m = 2; constant Integer n = 2 * m;", 6),
+        ("constant Integer n = 2 * m; constant Integer m = 2;", 6),
+    ],
+)
+def test_constant_bound_to_modified_constant(plain, expected):
+    """A constant bound to a modified constant takes the modified value."""
+    flat = _flatten_inline(
+        f"""
+    model Plain {plain} Real x[n]; Real y = n; end Plain;
+    model M Plain p(m = 3); end M;""",
+        "M",
+    )
+    value = flat.symbols["p.n"].value
+    assert getattr(value, "value", value) == expected
+    assert flat.symbols["p.x"].dimensions[1][0].value == expected
+    (equation,) = [e for e in flat.equations if e.left.name == "p.y"]
+    assert equation.right.value == expected
+
+
+def test_package_constant_modified_in_extends():
+    """A parameter bound to a constant of a redeclared package takes the modified value."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Real T0 = 290; end PM;
+        package Two extends PM(T0 = 300); end Two;
+        package Three extends PM(T0 = 310); end Three;
+        model PortVolume
+            replaceable package Medium = PM;
+            parameter Real T = Medium.T0;
+        end PortVolume;
+        model M
+            PortVolume a(redeclare package Medium = Two);
+            PortVolume b(redeclare package Medium = Three);
+            PortVolume c;
+        end M;
+    end P;""",
+        "P.M",
+    )
+    assert [flat.symbols[n + ".T"].value for n in "abc"] == [300, 310, 290]
+
+
+@pytest.mark.parametrize("type_use", ["", "parameter Medium.MyReal p_start = 1;"])
+def test_package_constant_size_of_modified_array(type_use):
+    """A package constant bound to size() of a modified package array folds to its value."""
+    flat = _flatten_inline(
+        f"""
+    package N
+        package PM
+            type MyReal = Real;
+            constant String names[:] = {{"default"}};
+            constant Integer nS = size(names, 1);
+            constant Integer nX = nS;
+            constant Integer nT = 1;
+            constant Integer nY = nT;
+        end PM;
+        package Two extends PM(names = {{"Water", "Air"}}, nT = 2); end Two;
+        package Three extends PM(names = {{"a", "b", "c"}}); end Three;
+        model Comp
+            replaceable package Medium = PM;
+            {type_use}
+            Real X[Medium.nX];
+            parameter Real Y[Medium.nY];
+            parameter Real a = Medium.nX;
+        end Comp;
+        model M
+            Comp c1;
+            Comp c2(redeclare package Medium = Two);
+            Comp c3(redeclare package Medium = Three);
+        end M;
+    end N;""",
+        "N.M",
+    )
+    components = ("c1", "c2", "c3")
+    assert [_dim(flat, c + ".X") for c in components] == [1, 2, 3]
+    assert [_dim(flat, c + ".Y") for c in components] == [1, 2, 1]
+    assert [flat.symbols[c + ".Medium.nX"].value.value for c in components] == [1, 2, 3]
+    assert [flat.symbols[c + ".Medium.nY"].value.value for c in components] == [1, 2, 1]
+    assert [flat.symbols[c + ".a"].value for c in components] == [1, 2, 3]
+
+
+def test_package_constant_if_binding_not_captured():
+    """A package constant if-binding never reads same-named symbols of the enclosing model."""
+    flat = _flatten_inline(
+        """
+    package J
+        partial package PM
+            constant Boolean fixedX = false;
+            constant Integer nS = 3;
+            constant Integer nX = nS - 1;
+            constant Integer nXi = if fixedX then 0 else nS - 1;
+        end PM;
+        model Comp
+            replaceable package Medium = PM;
+            parameter Integer k = Medium.nXi;
+            Real Xi[Medium.nXi];
+            Real X[Medium.nX];
+        end Comp;
+        model T parameter Integer nS = 99; parameter Boolean fixedX = true; Comp c; end T;
+    end J;""",
+        "J.T",
+    )
+    for name in ("c.k", "c.Medium.nXi", "c.Xi"):
+        symbol = flat.symbols[name]
+        values = [symbol.value, getattr(symbol.value, "value", None), *symbol.dimensions[-1]]
+        assert not any(isinstance(v, ast.IfExpression) for v in values), name
+    assert flat.symbols["c.k"].value.name == "c.Medium.nXi"
+    assert flat.symbols["c.X"].dimensions[-1][0].value == 2
+    assert flat.symbols["c.Medium.nX"].value.value == 2
+    assert (flat.symbols["nS"].value, flat.symbols["fixedX"].value) == (99, True)
+
+
+def test_unfoldable_binding_not_stored():
+    """An unfoldable binding resolved before flattening never leaves non-flat names."""
+    flat = _flatten_inline(
+        """
+    package N
+        package PM
+            constant String extra[:] = fill("", 0);
+            constant Integer nC = size(extra, 1);
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+        end PM;
+        package Two extends PM(nS = 2); end Two;
+        model Comp
+            replaceable package Medium = PM;
+            Real C[Medium.nC];
+            Real X[Medium.nX];
+            Real y[n];
+            parameter Integer n = k;
+            parameter Integer k = if b then 1 else 2;
+            parameter Boolean b;
+        end Comp;
+        model M Comp c1; Comp c2(redeclare package Medium = Two); end M;
+    end N;""",
+        "N.M",
+    )
+    for c in ("c1", "c2"):
+        assert flat.symbols[c + ".Medium.nC"].value.value is None
+        assert isinstance(flat.symbols[c + ".k"].value, ast.IfExpression)
+    assert [_dim(flat, c + ".X") for c in ("c1", "c2")] == [1, 2]
+
+
+def test_package_constant_outer_modification():
+    """A package constant takes its outermost modification, never an overridden default."""
+    flat = _flatten_inline(
+        """
+    package P
+        constant Integer k = 5;
+        package Q constant Integer n = 1; end Q;
+        package Q2 extends Q(n = 3); end Q2;
+        package Q3 extends Q2(n = 4); end Q3;
+        package Q4 extends Q(n = k); end Q4;
+        model Top Real a[Q.n]; Real b[Q2.n]; Real c[Q3.n]; Real d[Q4.n]; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert [_dim(flat, name) for name in "abc"] == [1, 3, 4]
+    assert _dim(flat, "d") != 1
+
+
+def test_package_constant_literal_expression_modification():
+    """A package constant modified to an expression of literals takes its folded value."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer c = 1; constant Integer d = 1; end PM;
+        package Q extends PM(c = -2, d = 2 * 3); end Q;
+        package R extends PM(d = c + 1); end R;
+        model Top
+            Real x[Q.d]; Real w[R.d]; parameter Integer p = Q.c; Real y;
+        equation
+            y = Q.c;
+        end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "x") == 6
+    assert _dim(flat, "w") != 1
+    assert flat.symbols["p"].value == -2
+    assert flat.equations[0].right.value == -2
+
+
+def test_redeclared_package_constant_literal_expression_modification():
+    """A constant of a redeclared package takes the folded value of a literal expression."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer c = 1; constant Integer d = 1; end PM;
+        package Q extends PM(c = -2, d = 2 * 3); end Q;
+        model V
+            replaceable package Medium = PM;
+            Real x[Medium.d]; parameter Integer p = Medium.c; Real y;
+        equation
+            y = Medium.c;
+        end V;
+        model Top V v(redeclare package Medium = Q); end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "v.x") == 6
+    assert flat.symbols["v.p"].value == -2
+    assert flat.equations[0].right.value == -2
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [
+        """
+        package PM
+            package Inner constant Integer nS = 1; end Inner;
+            replaceable package Sub = Inner;
+            constant Integer nX = Sub.nS;
+        end PM;
+        package Inner2 extends PM.Inner(nS = 2); end Inner2;
+        package Two extends PM(redeclare package Sub = Inner2); end Two;""",
+        """
+        package Inner constant Integer nS = 1; end Inner;
+        package Inner2 extends Inner(nS = 2); end Inner2;
+        package Two constant Integer nX = Inner2.nS; end Two;""",
+        """
+        constant Integer k = 3;
+        package Inner constant Integer nS = 1; end Inner;
+        package Inner2 extends Inner(nS = k); end Inner2;
+        package Two constant Integer nX = Inner2.nS; end Two;""",
+    ],
+)
+def test_package_constant_bound_to_modified_constant(packages):
+    """A package constant bound to a modified constant of another package never takes its default."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        {packages}
+        model M replaceable package Medium = Two; Real y[Medium.nX]; end M;
+        model Top M m; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "m.y") != 1
+
+
+@pytest.mark.parametrize("nested", ["record", "model", "package"])
+def test_package_constant_beside_nested_class_modification(nested):
+    """A package that also modifies a nested class flattens, never using constant defaults."""
+    variability = "constant" if nested == "package" else "parameter"
+    flat = _flatten_inline(
+        f"""
+    package P
+        package PM
+            {nested} Nested {variability} Integer m = 1; end Nested;
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+            constant Integer nY = 1;
+            constant Real T0 = 290;
+            constant Real T1 = T0;
+        end PM;
+        package A extends PM(Nested(m = 2), nS = 3, nY = nS, T0 = 300); end A;
+        model Comp
+            replaceable package Medium = PM;
+            Real x[Medium.nX];
+            Real z[Medium.nY];
+            Real w[Medium.nS];
+            parameter Real T = Medium.T1;
+            Real y;
+        equation
+            y = Medium.T1;
+        end Comp;
+        model M Comp c(redeclare package Medium = A); end M;
+    end P;""",
+        "P.M",
+    )
+    dim = _dim(flat, "c.x")
+    assert dim == 3 or isinstance(dim, ast.ComponentRef)
+    assert [_dim(flat, name) for name in ("c.z", "c.w")] == [3, 3]
+    for value in (flat.symbols["c.T"].value, flat.equations[0].right):
+        assert getattr(value, "name", value) in ("c.Medium.T1", 300)
+
+
+@pytest.mark.parametrize("value", ["size(arr, 1)", "if b then 2 else 3"])
+def test_package_constant_bound_to_unfolded_constant(value):
+    """A package constant bound to a constant modified to an unfolded value stays symbolic."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        constant Real arr[:] = fill(1.0, 3);
+        constant Boolean b = size(arr, 1) > 3;
+        package PM
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+            constant Integer nY = nS + 1;
+        end PM;
+        package Two extends PM(nS = {value}); end Two;
+        model M replaceable package Medium = PM; Real x[Medium.nX]; Real y[Medium.nY]; end M;
+        model Top M m(redeclare package Medium = Two); end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "m.x") not in (1, 2)
+    assert _dim(flat, "m.y") not in (2, 3)
+    assert flat.symbols["m.Medium.nX"].value != 1
+    assert flat.symbols["m.Medium.nY"].value != 2
+
+
+@pytest.mark.parametrize(
+    "earlier", ["", "parameter Integer k = Medium.Sub.nS;", "Real x[Medium.Sub.nS];"]
+)
+def test_package_constant_bound_to_registered_nested_constant(earlier):
+    """An earlier use of a nested package constant does not change a constant bound to it."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        package PM
+            package Inner constant Integer nS = 1; end Inner;
+            replaceable package Sub = Inner;
+            constant Integer nX = Sub.nS;
+        end PM;
+        package Inner2 extends PM.Inner(nS = 2); end Inner2;
+        package Two extends PM(redeclare package Sub = Inner2); end Two;
+        model M replaceable package Medium = Two; {earlier} Real y[Medium.nX]; end M;
+        model Top M m; end Top;
+    end P;""",
+        "P.Top",
+    )
+    assert _dim(flat, "m.y") == 2
+
+
+@pytest.mark.parametrize(
+    "medium, modification",
+    [
+        ("replaceable package Medium = PartialMedium;", "(redeclare package Medium = R134a)"),
+        ("package Medium = R134a;", ""),
+    ],
+)
+def test_package_constant_through_extends(medium, modification):
+    """A constant inherited by a package keeps its flat name and its modified value."""
+    flat = _flatten_inline(
+        f"""
+    package Lib
+        partial package PartialMedium
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+            constant Real T_ref = 300;
+            constant Real T_default = T_ref;
+        end PartialMedium;
+        package R134a extends PartialMedium(nS = 2); end R134a;
+        partial model PartialTest
+            {medium}
+            parameter Real T_start = Medium.T_default;
+            parameter Real X_start[Medium.nX];
+        end PartialTest;
+        model Ex extends PartialTest{modification}; end Ex;
+    end Lib;""",
+        "Lib.Ex",
+    )
+    assert "Medium.nX" in flat.symbols
+    assert not any(".PartialMedium." in name for name in flat.symbols)
+    assert flat.symbols["T_start"].value == 300
+    assert flat.symbols["X_start"].dimensions[-1][0].value == 2
+
+
+_INHERITED_MEDIUM = """
+    package T
+        partial package PM
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+            constant Real T1 = 290;
+            type MyReal = Real(min = 0);
+        end PM;
+        package Two extends PM(nS = 2, T1 = 300); end Two;
+        package Three = PM(nS = 3, T1 = 310);
+        model Base0 replaceable package Medium = PM; end Base0;
+        model Base1
+            extends Base0;
+            Real x[Medium.nX];
+            parameter Integer k = Medium.nX + 1;
+            Real y[k];
+            parameter Real T = Medium.T1;
+        end Base1;
+        model Sub extends Base1; end Sub;
+        model V1
+            replaceable package Medium = PM;
+            parameter Medium.MyReal p_start = 1;
+            Real x[Medium.nX];
+        end V1;
+        model E1 extends V1; end E1;
+        model SubE extends Base1(redeclare package Medium = Three); end SubE;
+        model Top
+            Sub s1(redeclare package Medium = Two);
+            Sub s2(redeclare package Medium = Three);
+            Sub s3(Medium(nS = 5));
+            Sub s4;
+        end Top;
+        model TopV
+            E1 e1(redeclare package Medium = Two);
+            E1 e2(redeclare package Medium = Three);
+        end TopV;
+    end T;"""
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("Top", {"s1": (2, 3, 300), "s2": (3, 4, 310), "s3": (5, 6, 290), "s4": (1, 2, 290)}),
+        ("SubE", {"": (3, 4, 310)}),
+        ("TopV", {"e1": (2, None, None), "e2": (3, None, None)}),
+    ],
+)
+def test_package_constant_through_extends_chain(model, expected):
+    """A dimension through a package redeclared past two extends takes the replacement."""
+    flat = _flatten_inline(_INHERITED_MEDIUM, f"T.{model}")
+    for component, (nx, ny, t) in expected.items():
+        prefix = f"{component}." if component else ""
+        assert flat.symbols[f"{prefix}x"].dimensions[-1][0].value == nx
+        assert flat.symbols[f"{prefix}Medium.nX"].value.value == nx
+        if ny is not None:
+            assert flat.symbols[f"{prefix}y"].dimensions[-1][0].value == ny
+            assert flat.symbols[f"{prefix}T"].value == t
+    assert not any(".PM." in name for name in flat.symbols)
+
+
+def test_modification_from_outer_package_constant():
+    """A modification naming a constant of a package outside the model keeps that package."""
+    flat = _flatten_inline(
+        """
+    package L
+        partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package Two extends PM(nS = 2); end Two;
+        package Three = PM(nS = 3);
+        model Inner parameter Integer n = 1; Real x[n]; end Inner;
+        model M Inner i(n = Two.nX); Inner j(n = Three.nX); end M;
+        model Top M m; end Top;
+    end L;""",
+        "L.Top",
+    )
+    for component, package, value in (("m.i", "Two", 2), ("m.j", "Three", 3)):
+        binding = flat.symbols[f"{component}.n"].value
+        if isinstance(binding, ast.Primary):
+            binding = binding.value
+        if isinstance(binding, int):
+            assert binding == value
+        else:
+            assert binding.name == f"L.{package}.nX"
+
+
+@pytest.mark.parametrize(
+    "component, expected",
+    [
+        ("Comp c(redeclare package Medium = Two);", {"c.X": 2}),
+        ("Wrap w;", {"w.c.X": 1, "w.c.Y": 1}),
+        ("Wrap w(redeclare package Medium = Two);", {"w.c.X": 2}),
+        ("Wrap w(redeclare package Medium = Three);", {"w.c.X": 3, "w.c.Y": 3}),
+        ("Wrap w(redeclare package Medium = PM(nX = 4));", {"w.c.X": 4}),
+        ("Wrap2 w2(redeclare package Medium = Two);", {"w2.w.c.X": 2}),
+        ("WrapV w(redeclare package Medium = Two(nS = 3));", {"w.v": 3, "w.c.X": 3}),
+        ("CompExt c(redeclare package Medium = Two);", {"c.X": 2}),
+        ("WrapModV w(redeclare package Medium = Two);", {"w.v": 5, "w.c.X": 5}),
+        ("WrapV w(redeclare package Medium = Two, Medium(nS = 4));", {"w.v": 4, "w.c.X": 4}),
+        ("WrapModV w;", {"w.v": 5, "w.c.X": 5}),
+    ],
+    ids=[
+        "direct",
+        "default",
+        "nested",
+        "nested_three",
+        "modifier",
+        "two_levels",
+        "applied_first",
+        "inherited_self",
+        "declaration_modifier",
+        "element_modifier",
+        "declaration_modifier_default",
+    ],
+)
+def test_package_constant_through_nested_redeclare(component, expected):
+    """A package passed down as `redeclare package Medium = Medium` is the outer replacement."""
+    flat = _flatten_inline(
+        f"""
+    package N
+        partial package PM
+            constant String names[:] = {{"a"}};
+            final constant Integer nN = size(names, 1);
+            constant Integer nS = 1;
+            constant Integer nX = nS;
+        end PM;
+        package Two extends PM(nS = 2); end Two;
+        package Three extends PM(nX = 3, names = {{"a", "b", "c"}}); end Three;
+        model Comp replaceable package Medium = PM; Real X[Medium.nX]; Real Y[Medium.nN]; end Comp;
+        model CompExt extends Comp(redeclare package Medium = Medium); end CompExt;
+        model Wrap
+            replaceable package Medium = PM;
+            Comp c(redeclare package Medium = Medium);
+        end Wrap;
+        model Wrap2
+            replaceable package Medium = PM;
+            Wrap w(redeclare package Medium = Medium);
+        end Wrap2;
+        model WrapV
+            replaceable package Medium = PM;
+            Real v[Medium.nX];
+            Comp c(redeclare package Medium = Medium);
+        end WrapV;
+        model WrapModV
+            replaceable package Medium = PM(nS = 5);
+            Real v[Medium.nX];
+            Comp c(redeclare package Medium = Medium);
+        end WrapModV;
+        model M {component} end M;
+    end N;""",
+        "N.M",
+    )
+    for name, size in expected.items():
+        assert flat.symbols[name].dimensions[-1][0].value == size
+    for name in ("c.Medium.nX", "w.c.Medium.nX", "w2.w.c.Medium.nX"):
+        if name in flat.symbols:
+            assert flat.symbols[name].value.value == expected[name[: -len("Medium.nX")] + "X"]
+
+
+@pytest.mark.parametrize("h", [2, 3])
+def test_package_constant_through_nested_package_redeclare(h):
+    """A package passed down as `redeclare package Medium = Medium` keeps its redeclares."""
+    flat = _flatten_inline(
+        f"""
+    package T
+        package M1 constant Integer n = 1; end M1;
+        package M2 constant Integer n = 2; end M2;
+        package M3 constant Integer n = 3; end M3;
+        package BaseMed replaceable package Sub = M1; constant Integer nX = Sub.n; end BaseMed;
+        model CompS replaceable package Medium = BaseMed; Real X[Medium.nX]; end CompS;
+        model WrapS
+            replaceable package Medium = BaseMed;
+            Real v[Medium.nX];
+            CompS c(redeclare package Medium = Medium);
+        end WrapS;
+        model M
+            WrapS s(redeclare package Medium = BaseMed, Medium(redeclare package Sub = M{h}));
+        end M;
+    end T;""",
+        "T.M",
+    )
+    assert [flat.symbols[n].dimensions[-1][0].value for n in ("s.v", "s.c.X")] == [h, h]
+
+
+def test_outer_modified_constant_of_inherited_constrained_component():
+    """Outer modifiers win over an inherited component's constraining-clause modifiers."""
+    flat = _flatten_inline(
+        """
+    package P
+        model Consts constant Integer n = 1; constant Integer j = 1; end Consts;
+        model Arr parameter Integer n = 1; Real v[n]; end Arr;
+        model Holder
+            replaceable Consts a constrainedby Consts(n = 3);
+            Arr l(n = a.n);
+            parameter Integer h = a.j;
+            Real z[h];
+        end Holder;
+        model Derived extends Holder; end Derived;
+        model M Derived i(a(n = 7, j = 8)); Derived k(a(n = 5, j = 6)); end M;
+    end P;""",
+        "P.M",
+    )
+    dims = {name: _dim(flat, name) for name in ("i.l.v", "i.z", "k.l.v", "k.z")}
+    assert dims == {"i.l.v": 7, "i.z": 8, "k.l.v": 5, "k.z": 6}
+    values = {name: flat.symbols[name].value for name in ("i.l.n", "i.h", "k.l.n", "k.h")}
+    assert values == {"i.l.n": 7, "i.h": 8, "k.l.n": 5, "k.h": 6}
+
+
+@pytest.mark.parametrize(
+    "model, name, folds",
+    [("Pass", "c.h", False), ("PassTwice", "p.c.h", False), ("Direct", "c.h", True)],
+)
+def test_dimension_in_passed_down_replacement(model, name, folds):
+    """A dimension stays symbolic if the final replacement's clause has modifiers."""
+    flat = _flatten_inline(
+        """
+    package S
+        partial model P
+            parameter Integer n = 1; parameter Integer k = n + 1; Real y[n]; Real z[k];
+        end P;
+        model A extends P; end A;
+        model B extends P; end B;
+        partial model Outer replaceable model H = A constrainedby P(final n = 2); end Outer;
+        model Cycle replaceable model H = A constrainedby P; H h; end Cycle;
+        model Plain
+            replaceable model H = P constrainedby P; Cycle c(redeclare model H = H);
+        end Plain;
+        model Pass extends Outer; Cycle c(redeclare model H = H); end Pass;
+        model PassTwice extends Outer; Plain p(redeclare model H = H); end PassTwice;
+        model Direct Cycle c(redeclare model H = B); end Direct;
+    end S;""",
+        f"S.{model}",
+    )
+    sizes = [_dim(flat, f"{name}.{array}") for array in ("y", "z")]
+    if folds:
+        assert sizes == [1, 2]
+    else:
+        # Constraining-clause modifiers are not applied, so the default sizes are wrong
+        assert not any(isinstance(size, int) for size in sizes)
+
+
+_CONSTRAINED_CHAIN = "replaceable Chain a constrainedby Chain(y = {1, 2, 3}, n = 3);"
+_MODIFIED_CHAIN = "Chain a(y = {1, 2, 3}, n = 3);"
+
+
+@pytest.mark.parametrize(
+    "component, name, expected",
+    [
+        ("Pipe p(redeclare package Medium = Two, redeclare model HT = LHT);", "p.ht.X", None),
+        ("Pipe q(redeclare package Medium = Two);", "q.ht.X", None),
+        ("RTP r(redeclare package Medium = Two, redeclare Fast com);", "r.com.X", None),
+        ("Plain u(redeclare package Medium = Two);", "u.com.X", 2),
+        ("Own o;", "o.X", None),
+        ("Real x[w.c.k]; W w;", "x", None),
+        ("Real x[v.c.k]; V v;", "x", 4),
+        (
+            "extends PHT(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));",
+            "X",
+            None,
+        ),
+        ("PHT h(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));", "h.X", None),
+        ("Holder g(redeclare replaceable Arr a constrainedby Arr(n = 3));", "g.a.v", None),
+        ("Holder g(redeclare replaceable Arr a(n = 3) constrainedby Arr);", "g.a.v", 3),
+        ("Derived d(redeclare package Medium = One);", "d.X", None),
+        ("DerivedC d(redeclare SubArr a);", "d.a.v", None),
+        ("Real x[u.c.k]; U u(redeclare Cmp c);", "x", None),
+        ("Wrap w(redeclare package Medium = One);", "w.c.X", None),
+        (
+            "Pass w(redeclare replaceable package Medium = One constrainedby PM(nS = 2));",
+            "w.c.X",
+            None,
+        ),
+        (
+            "extends Pass(redeclare replaceable package Medium = One constrainedby PM(nS = 2));",
+            "c.X",
+            None,
+        ),
+        ("Pass w(redeclare package Medium = Two);", "w.c.X", 2),
+        (
+            "extends MidP(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));",
+            "X",
+            None,
+        ),
+        (
+            "extends MidP(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));",
+            "Y",
+            None,
+        ),
+        ("extends MidH(redeclare replaceable Arr a constrainedby Arr(n = 3));", "Y", None),
+        ("replaceable Chain a constrainedby Chain(n = 3);", "a.u", None),
+        ("replaceable Chain a constrainedby Chain(n = 3);", "a.w", None),
+        ("ChainHolder h;", "h.a.u", None),
+        ("Chain c(n = 5);", "c.u", 6),
+        ("Chain c(n = 5);", "c.w", 7),
+        (_CONSTRAINED_CHAIN + " Real z[a.k];", "z", None),
+        (_CONSTRAINED_CHAIN + " Real z[a.n];", "z", None),
+        (_CONSTRAINED_CHAIN + " parameter Integer m = a.n; Real z[m];", "z", None),
+        (_CONSTRAINED_CHAIN + " Real z[a.k + 1];", "z", None),
+        (_CONSTRAINED_CHAIN + " Real z[size(a.y, 1)];", "z", None),
+        (_MODIFIED_CHAIN + " Real z[a.k];", "z", 4),
+        (_MODIFIED_CHAIN + " Real z[a.n];", "z", 3),
+        (_MODIFIED_CHAIN + " parameter Integer m = a.n; Real z[m];", "z", 3),
+        (_MODIFIED_CHAIN + " Real z[a.k + 1];", "z", 5),
+        (_MODIFIED_CHAIN + " Real z[size(a.y, 1)];", "z", 3),
+        ("In i;", "i.a.v", None),
+        ("In i;", "i.b.v", 4),
+        ("Later o(q = 5);", "o.a.v", None),
+        ("Later o(q = 5);", "o.b.v", 5),
+        ("Later o(q = 5);", "o.u", 5),
+        (
+            "replaceable Consts a constrainedby Consts(n = 3); parameter Integer m = a.k;"
+            " Real z[m];",
+            "z",
+            None,
+        ),
+        ("Consts a(n = 5); parameter Integer m = a.k; Real z[m];", "z", 6),
+        ("PipeK p; Real y[p.ht.k];", "y", None),
+        ("PipeK p; parameter Integer m = p.ht.k; Real z[m];", "z", None),
+        ("PK c(k = 5); Real y[c.k];", "y", 5),
+        ("extends MidK(redeclare replaceable Consts a constrainedby Consts(n = 3));", "u", None),
+        ("extends MidK(a(n = 5));", "u", 6),
+    ],
+    ids=[
+        "class_redeclared",
+        "class",
+        "component_redeclared",
+        "no_modifiers",
+        "package",
+        "outside_reference",
+        "outside_reference_no_modifiers",
+        "extends_redeclare_package",
+        "redeclare_package",
+        "redeclare_component",
+        "redeclare_component_no_modifiers",
+        "subsequent_redeclare_package",
+        "subsequent_redeclare_component",
+        "redeclare_declared_component",
+        "passed_through_redeclare_package",
+        "passed_through_outer_redeclare_package",
+        "passed_through_extends_redeclare_package",
+        "passed_through_outer_redeclare_package_no_modifiers",
+        "two_level_extends_redeclare_package",
+        "two_level_extends_redeclare_package_parameter",
+        "two_level_extends_redeclare_component",
+        "parameter_chain",
+        "parameter_chain_expression",
+        "parameter_chain_nested",
+        "parameter_chain_modified",
+        "parameter_chain_expression_modified",
+        "flattened_reference",
+        "flattened_reference_literal",
+        "flattened_reference_parameter",
+        "flattened_reference_expression",
+        "flattened_reference_size",
+        "flattened_reference_modified",
+        "flattened_reference_literal_modified",
+        "flattened_reference_parameter_modified",
+        "flattened_reference_expression_modified",
+        "flattened_reference_size_modified",
+        "flattened_modifier_reference",
+        "flattened_modifier_reference_modified",
+        "later_modifier_reference",
+        "later_modifier_reference_no_modifiers",
+        "later_reference_outside",
+        "flattened_constant_reference",
+        "flattened_constant_reference_modified",
+        "flattened_reference_class_type",
+        "flattened_reference_class_type_parameter",
+        "flattened_reference_class_type_modified",
+        "extends_redeclare_component_binding",
+        "extends_modified_component_binding",
+    ],
+)
+def test_dimension_under_constraining_modifiers(component, name, expected):
+    """A dimension inside an element with constrainedby modifiers stays symbolic."""
+    flat = _flatten_inline(
+        f"""
+    package N
+        partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package Two extends PM(nS = 2); end Two;
+        model PHT replaceable package Medium = PM; Real X[Medium.nX]; end PHT;
+        model LHT extends PHT; end LHT;
+        model Fast extends PHT; end Fast;
+        model Pipe
+            replaceable package Medium = PM;
+            replaceable model HT = PHT constrainedby PHT(redeclare final package Medium = Medium);
+            HT ht;
+        end Pipe;
+        model RTP
+            replaceable package Medium = PM;
+            replaceable PHT com constrainedby PHT(redeclare final package Medium = Medium);
+        end RTP;
+        model Plain
+            replaceable package Medium = PM;
+            replaceable PHT com(redeclare package Medium = Medium) constrainedby PHT;
+        end Plain;
+        model Own
+            replaceable package Medium = PM constrainedby PM(nS = 2);
+            Real X[Medium.nX];
+        end Own;
+        model Cmp parameter Integer k = 1; end Cmp;
+        model W replaceable Cmp c constrainedby Cmp(k = 7); end W;
+        model V Cmp c(k = 4); end V;
+        model Arr parameter Integer n = 1; Real v[n]; end Arr;
+        model Holder replaceable Arr a; end Holder;
+        package One extends PM; end One;
+        model Derived
+            extends PHT(redeclare replaceable package Medium = PM constrainedby PM(nS = 2));
+        end Derived;
+        model SubArr extends Arr; end SubArr;
+        model DerivedC
+            extends Holder(redeclare replaceable Arr a constrainedby Arr(n = 3));
+        end DerivedC;
+        model SubCmp extends Cmp; end SubCmp;
+        model U replaceable SubCmp c constrainedby Cmp(k = 7); end U;
+        model Wrap
+            replaceable package Medium = PM constrainedby PM(nS = 2);
+            PHT c(redeclare package Medium = Medium);
+        end Wrap;
+        model Pass
+            replaceable package Medium = PM; PHT c(redeclare package Medium = Medium);
+        end Pass;
+        model MidP extends PHT; parameter Integer k = Medium.nX; Real Y[k]; end MidP;
+        model MidH extends Holder; Real Y[a.n]; end MidH;
+        model Chain
+            parameter Integer n = 1; parameter Integer k = n + 1; Real u[k]; Real w[k + 1];
+            parameter Real y[:] = {{1}};
+        end Chain;
+        model ChainHolder replaceable Chain a constrainedby Chain(n = 3); end ChainHolder;
+        model In
+            replaceable Cmp c constrainedby Cmp(k = 7); Cmp d(k = 4); Arr a(n = c.k); Arr b(n = d.k);
+        end In;
+        model Later
+            replaceable Arr a(n = p) constrainedby Arr(n = 3); Arr b(n = p); Real u[p];
+            parameter Integer p = q; parameter Integer q = 2;
+        end Later;
+        model Consts constant Integer n = 1; constant Integer k = n + 1; end Consts;
+        model MidK replaceable Consts a; parameter Integer m = a.k; Real u[m]; end MidK;
+        model PK parameter Integer k = 1; end PK;
+        model PipeK replaceable model HT = PK constrainedby PK(k = 5); HT ht; end PipeK;
+        model M {component} end M;
+    end N;""",
+        "N.M",
+    )
+    if expected is None:
+        # Constraining-clause modifiers are not applied, so the default package is wrong
+        assert not isinstance(_dim(flat, name), int)
+        if name.endswith("X"):
+            nx = flat.symbols[name[: -len("X")] + "Medium.nX"].value
+            assert not (isinstance(nx, ast.Primary) and nx.value is not None)
+    else:
+        assert _dim(flat, name) == expected
+
+
+@pytest.mark.parametrize("holder", ["HolderAfter", "MidH"])
+@pytest.mark.parametrize(
+    "redeclare, expected",
+    [("redeclare Base c(n = 4)", 4), ("redeclare Two c", 2), ("redeclare Three c", 3)],
+)
+def test_dimension_member_of_redeclared_component(holder, redeclare, expected):
+    """A dimension using a later or inherited redeclared component's member folds to it."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        model Base parameter Integer n = 1; end Base;
+        model Two extends Base(n = 2); end Two;
+        model Three extends Base(n = 3); end Three;
+        model Arr parameter Integer n = 1; Real v[n]; end Arr;
+        model HolderAfter
+            parameter Integer k = c.n; Real x[c.n]; Real y[k]; Arr i(n = c.n);
+            replaceable Base c;
+        end HolderAfter;
+        model BaseH replaceable Base c; end BaseH;
+        model MidH
+            extends BaseH; parameter Integer k = c.n; Real x[c.n]; Real y[k]; Arr i(n = c.n);
+        end MidH;
+        model HolderBefore replaceable Base c; Real x[c.n]; end HolderBefore;
+        model M {holder} h({redeclare}); HolderBefore b(redeclare Two c); HolderAfter a(c(n = 6)); end M;
+    end P;""",
+        "P.M",
+    )
+    assert flat.symbols["h.c.n"].value == expected
+    assert [_dim(flat, f"h.{n}") for n in ("x", "y", "i.v")] == [expected] * 3
+    assert (_dim(flat, "b.x"), _dim(flat, "a.x")) == (2, 6)
+
+
+def test_dimension_parameter_binding_cycle():
+    """A cyclic parameter binding leaves a dimension symbolic instead of recursing."""
+    flat = _flatten_inline(
+        """
+    model Plain Real x[n]; parameter Integer n = m; parameter Integer m = n; end Plain;
+    model Inner parameter Integer n = 1; end Inner;
+    model Mod
+        Inner i(n = a);
+        parameter Integer a = b;
+        parameter Integer b = a;
+        Real x[a];
+    end Mod;
+    model M Plain p; Mod q; end M;""",
+        "M",
+    )
+    assert isinstance(flat.symbols["q.x"].dimensions[1][0], ast.ComponentRef)
+    assert isinstance(flat.symbols["p.x"].dimensions[1][0], ast.ComponentRef)
+
+
+def test_dimension_reuses_modification_placeholder():
+    """A parameter used in a modification and then in a dimension folds in both."""
+    flat = _flatten_inline(
+        """
+    model Inner parameter Integer n = 1; Real x[n]; end Inner;
+    model Plain
+        Inner i(n = m);
+        Real x[m];
+        parameter Integer m = k + 1;
+        parameter Integer k = 2;
+    end Plain;
+    model M Plain p(k = 3); end M;""",
+        "M",
+    )
+    assert _dim(flat, "p.i.x") == 4
+    assert _dim(flat, "p.x") == 4
+
+
+def test_dimension_parameter_chain_resolved_once(monkeypatch):
+    """Each parameter of a chain flattened later has its binding resolved once."""
+    resolve = _flattening._resolve_unflattened_binding
+    calls = []
+
+    def count(symbol, *args, **kwargs):
+        calls.append(symbol.name)
+        return resolve(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(_flattening, "_resolve_unflattened_binding", count)
+    chain = " ".join(f"parameter Integer n{i} = n{i + 1} + 1;" for i in range(9))
+    flat = _flatten_inline(f"model M Real x[n0]; {chain} parameter Integer n9 = 1; end M;", "M")
+    assert flat.symbols["x"].dimensions[0][0].value == 10
+    assert max(calls.count(name) for name in set(calls)) == 1
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("Real x[size(p.y, 1)];", 3),
+        ("Real x[size(p.y, 2)];", 2),
+        ("Real x[size(p.w, 2)];", 2),
+        ("parameter Integer n = size(p.y, 1); Real x[n];", 3),
+        ("Real x[p[1].n];", 2),
+    ],
+)
+def test_dimension_size_of_component_array(decls, expected):
+    """size() of a member of an array of components counts the component dimensions."""
+    flat = _flatten_inline(
+        f"""
+    model P
+        parameter Real y[2] = {{1, 2}};
+        parameter Real w[:] = {{1, 2}};
+        parameter Integer n = size(y, 1);
+        Real z[size(w, 1)];
+    end P;
+    model M P p[3]; {decls} end M;""",
+        "M",
+    )
+    assert _dim(flat, "p.z", 1) == 2
+    assert _dim(flat, "x", 0) == expected
+
+
+def test_dimension_size_of_symbolic_component_axis():
+    """size() on a symbolic component axis stays symbolic, not the colon member's length."""
+    flat = _flatten_inline(
+        """
+    model P parameter Real y[:] = {1, 2}; end P;
+    model M parameter Integer n; P p[n]; Real x[size(p.y, 1)]; Real z[size(p.y, 2)]; end M;""",
+        "M",
+    )
+    assert not isinstance(_dim(flat, "x", 0), int)
+    assert _dim(flat, "z", 0) == 2
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [
+        "model M Real x[size(p.y, 1)]; P p[3]; end M;",
+        "model B P p[3]; end B; model M extends B; Real x[size(p.y, 1)]; end M;",
+    ],
+)
+def test_dimension_size_of_unflattened_component_array(classes):
+    """size() of a member of a later-flattened array of components never folds to the member axis."""
+    flat = _flatten_inline(f"model P parameter Real y[4] = ones(4); end P; {classes}", "M")
+    assert isinstance(dim := _dim(flat, "x", 0), ast.Node) or dim == 3
+
+
+@pytest.mark.parametrize(
+    "decls, evaluate_parameters, checked",
+    [
+        ("Comp c[2]; Comp d;", False, ["d.x1", "d.x2"]),
+        ("Comp c[2];", True, ["c.n1", "c.n2"]),
+    ],
+)
+def test_size_of_package_constant_in_component_array(decls, evaluate_parameters, checked):
+    """size() of a package constant never takes the enclosing component array dimension."""
+    ast_tree = parser.parse(
+        f"""
+    package Lib
+    package PM
+        constant String names[:] = {{"a", "b", "c", "d", "e"}};
+        constant Real y[5] = {{1, 2, 3, 4, 5}};
+    end PM;
+    model Comp
+        replaceable package Medium = PM;
+        parameter Integer n1 = size(Medium.names, 1);
+        parameter Integer n2 = size(Medium.y, 1);
+        Real x1[size(Medium.names, 1)];
+        Real x2[size(Medium.y, 1)];
+    end Comp;
+    model M {decls} end M;
+    end Lib;"""
+    )
+    flat = tree.flatten_class(ast_tree, "Lib.M", evaluate_parameters=evaluate_parameters)
+    for name in checked:
+        sym = flat.symbols[name]
+        value = sym.value if name.split(".")[-1].startswith("n") else sym.dimensions[-1][0]
+        assert not (isinstance(value, ast.Primary) and value.value not in (None, 5)), name
+
+
+def test_dimension_size_axis_of_2d_arrays():
+    """size() picks the requested axis of a matrix and of a 2-D array of components."""
+    flat = _flatten_inline(
+        """
+    model P
+        parameter Real y[2, 5] = ones(2, 5);
+        Real a[na];
+        Real b[nb];
+        parameter Integer na = size(y, 1), nb = size(y, 2);
+    end P;
+    model M
+        P p[3, 4];
+        Real a[size(p.y, 1)]; Real b[size(p.y, 2)]; Real c[size(p.y, 3)]; Real d[size(p.y, 4)];
+    end M;""",
+        "M",
+    )
+    for name, size in {"a": 3, "b": 4, "c": 2, "d": 5}.items():
+        assert flat.symbols[name].dimensions[0][0].value == size
+    assert flat.symbols["p.a"].dimensions[-1][0].value == 2
+    assert flat.symbols["p.b"].dimensions[-1][0].value == 5
+
+
+def test_dimension_size_of_member_inside_components():
+    """size() of a member of a component counts the same inside enclosing components."""
+    flat = _flatten_inline(
+        """
+    model P parameter Real y[4] = ones(4); parameter Real w[:] = {1, 2}; end P;
+    model S
+        P p[3]; P q;
+        parameter Integer n = size(p.y, 1);
+        Real x[n]; Real z[size(p.y, 2)]; Real xw[size(q.w, 1)];
+        Real later[n2]; Real chain[m]; Real colon[size(a, 1)];
+        parameter Integer n2 = size(p.y, 2);
+        parameter Integer m = k + 2;
+        parameter Integer k = size(p.y, 1);
+        parameter Integer a[:] = {size(p.y, 1), size(p.y, 2), 1, 1, 1};
+    end S;
+    model Q S s[2]; Real a[size(s.p.y, 1)]; Real b[size(s.p.y, 2)]; Real c[size(s.p.y, 3)]; end Q;
+    model M S sa; S sb[2]; Q q; end M;""",
+        "M",
+    )
+    sizes = {"x": 3, "z": 4, "xw": 2, "later": 4, "chain": 5, "colon": 5}
+    for name, size in sizes.items():
+        assert _dim(flat, f"sa.{name}") == _dim(flat, f"sb.{name}") == size, name
+        assert _dim(flat, f"q.s.{name}") == size, name
+    assert [_dim(flat, f"q.{name}") for name in "abc"] == [2, 3, 4]
+
+
+def test_dimension_expression_of_member_size_parameter():
+    """A dimension folds through parameters bound to size() of a record member."""
+    flat = _flatten_inline(
+        """
+    record Cur parameter Real V[:] = {0}; parameter Real W[2, 3]; end Cur;
+    model Pump
+        parameter Cur per;
+        parameter Integer nOri = size(per.V, 1);
+        parameter Integer nW = 2 * size(per.W, 2);
+        Real x[nOri]; Real y[nOri + 1]; Real z[nW];
+    end Pump;
+    model M Pump a(per(V = {1, 2, 3})); Pump b[2](per(V = {1, 2})); end M;""",
+        "M",
+    )
+    assert [_dim(flat, f"a.{name}") for name in "xyz"] == [3, 4, 6]
+    assert [_dim(flat, f"b.{name}") for name in "xyz"] == [2, 3, 6]
+
+
+@pytest.mark.parametrize(
+    "declaration, axis, expected",
+    [
+        ("y[:, :] = [1, 1]", 1, None),
+        ("y[:, :] = [1, 2, 3]", 2, None),
+        ("y[:, :] = [1, 2, 3; 4, 5, 6]", 1, 2),
+        ("y[:, :] = [1, 2, 3; 4, 5, 6]", 2, 3),
+        ("y[:, :] = {{1, 2, 3}}", 1, 1),
+        ("y[:, :] = {{1, 2, 3}, {4, 5, 6}}", 1, 2),
+        ("y[:, :] = {{1, 2, 3}, {4, 5, 6}}", 2, 3),
+        ("y[:, :] = [{1, 2, 3}, {4, 5, 6}]", 1, None),
+        ("y[:, :] = [{1, 2, 3}, {4, 5, 6}]", 2, None),
+        ("y[:, :] = [{1, 2, 3}]", 1, None),
+        ("y[:, :] = [1; 2]", 1, 2),
+        ("y[:, :] = [-1, s; 3, 2 * s]", 2, 2),
+        ("y[:] = {1, 2}", 0, None),
+        ("y[:] = {1, 2}", 2, None),
+    ],
+)
+def test_dimension_size_of_matrix_binding(declaration, axis, expected):
+    """size() of a colon dimension folds only for an axis in range whose binding nesting matches."""
+    flat = _flatten_inline(
+        f"model M parameter Real s = 1; parameter Real {declaration};"
+        f" Real x[size(y, {axis})]; end M;",
+        "M",
+    )
+    dim = _dim(flat, "x", 0)
+    assert isinstance(dim, ast.Node) if expected is None else dim == expected
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("parameter Integer a[:] = {size(a, 1), 2};", None),
+        ("parameter Integer a[:] = {size(b, 1)}; parameter Integer b[:] = {size(a, 1)};", None),
+        (
+            "parameter Integer a[:] = {size(b, 1), size(b, 1), 1};"
+            " parameter Integer b[:] = {size(c, 1), 2}; parameter Integer c[:] = {1, 2, 3, 4};",
+            3,
+        ),
+    ],
+)
+def test_dimension_size_of_cyclic_binding(decls, expected):
+    """size() of a colon array whose binding refers back to it stays symbolic."""
+    flat = _flatten_inline(f"model M {decls} Real x[size(a, 1)]; end M;", "M")
+    dim = _dim(flat, "x", 0)
+    assert isinstance(dim, ast.Node) if expected is None else dim == expected
+
+
+@pytest.mark.parametrize("evaluate_parameters", [False, True])
+@pytest.mark.parametrize(
+    "decls",
+    [
+        "parameter Real a[2, 3] = {{1, 2, 3}, {4, 5, 6}}; parameter Integer s[2] = size(a);"
+        " Real x[s[1]]; Real y[size(a, 2)];",
+        "Real x[s[1]]; Real y[size(a, 2)]; parameter Integer s[2] = size(a);"
+        " parameter Real a[2, 3] = {{1, 2, 3}, {4, 5, 6}};",
+    ],
+)
+def test_dimension_through_one_argument_size(decls, evaluate_parameters):
+    """A dimension folding through a one-argument size(a) binding translates."""
+    ast_tree = parser.parse(f"model M {decls} end M;")
+    flat = tree.flatten_class(ast_tree, "M", evaluate_parameters=evaluate_parameters)
+    assert _dim(flat, "y", 0) == 3
+    assert isinstance(x := _dim(flat, "x", 0), ast.Node) or x == 2
+
+
+@pytest.mark.parametrize(
+    "decls, expected",
+    [
+        ("parameter Integer n = size(y, 1); Real x[n]; Real y[3];", 3),
+        ("parameter Real y[2, 5] = ones(2, 5); Real x[size(y[1], 1)];", 5),
+        ("parameter Real y[2, 5] = ones(2, 5); parameter Integer n = size(y[1], 1); Real x[n];", 5),
+        ("parameter Real y[:, :] = fill(1.0, 2, 3); Real x[size(y, 2)];", 3),
+        ("parameter Real c[3] = ones(3); parameter Real y[:, :] = [c; c]; Real x[size(y, 1)];", 6),
+        ("parameter Real c[3] = ones(3); parameter Real y[:, :] = [c; c]; Real x[size(y, 2)];", 1),
+        ("parameter Real y[:, :] = [ones(2, 2); ones(2, 2)]; Real x[size(y, 1)];", 4),
+        ("parameter Real y[:, :] = [ones(2, 2); ones(2, 2)]; Real x[size(y, 2)];", 2),
+        ("parameter Real c[:] = {2, 3}; parameter Real y[:, :] = [1; c]; Real x[size(y, 1)];", 3),
+        (
+            "parameter Real c[:] = {2, 3}; parameter Real y[:, :] = [4, c; 1, 2, 3];"
+            " Real x[size(y, 2)];",
+            3,
+        ),
+    ],
+)
+def test_dimension_size_of_subscript_or_call_binding(decls, expected):
+    """size() of a subscripted array or of a colon array bound to a call is right or symbolic."""
+    flat = _flatten_inline(f"model M {decls} end M;", "M")
+    assert isinstance(dim := _dim(flat, "x", 0), ast.Node) or dim == expected
+
+
+@pytest.mark.parametrize(
+    "component, sizes",
+    [
+        ("Early a(per(final cur = per.cur));", {"d": None, "e": None, "f": 2, "h": None}),
+        ("Early a(per(final cur = per.cur));", {"i": None, "j": None, "k": None, "l": 2}),
+        ("Early a(per = per);", {"d": None, "e": None, "f": 2, "h": None}),
+        ("Early a(per = per);", {"i": None, "j": None, "k": None, "l": 2}),
+        ("Early a(per(cur(n = 5)));", {"i": 5, "j": 6, "k": 5, "l": 2}),
+        (
+            "Early a(per(cur(u = {0, 1}, n = 5, v = {0, 1, 2, 3})));",
+            {"d": 2, "e": 5, "f": 2, "h": 4},
+        ),
+        ("Late a(cur = per.cur);", {"d": None, "e": None, "g": None}),
+        ("Late a(cur(u = {0, 1}, n = 5));", {"e": 5, "g": 6}),
+        ("Within a = w;", {"d": None}),
+        ("Within a(u = {0, 1});", {"d": 2}),
+        ("OpUse a(op = op);", {"d": None}),
+        ("OpUse a(op(u = {0, 1}));", {"d": 2}),
+    ],
+)
+def test_dimension_using_member_of_bound_record(component, sizes):
+    """A dimension using a default that a record binding replaces stays symbolic (None)."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        type Flow = Real(unit = "m3/s");
+        record Curve
+            parameter Real u[:] = {{0}}; parameter Integer n = 1;
+            parameter Real y[n]; parameter Real z[2];
+            parameter Flow v[:] = {{0}}; parameter Integer next = n + 1; parameter Flow w[2];
+        end Curve;
+        record Generic parameter Curve cur; end Generic;
+        record Within Real d[size(u, 1)]; parameter Real u[:] = {{0}}; end Within;
+        operator record Op parameter Real u[:] = {{0}}; end Op;
+        model Early
+            parameter Generic per;
+            Real d[size(per.cur.u, 1)]; Real e[size(per.cur.y, 1)]; Real f[size(per.cur.z, 1)];
+            Real h[size(per.cur.v, 1)];
+            parameter Integer m = per.cur.n; Real i[m]; Real j[per.cur.next]; Real k[per.cur.n];
+            Real l[size(per.cur.w, 1)];
+        end Early;
+        model Late
+            Real d[size(cur.u, 1)]; Real e[cur.n]; Real g[cur.n + 1]; parameter Curve cur;
+        end Late;
+        model OpUse parameter Op op; Real d[size(op.u, 1)]; end OpUse;
+        model M
+            parameter Generic per(cur(u = {{0, 0.5, 1}}, n = 3, v = {{1, 2, 3}}));
+            parameter Within w(u = {{1, 2, 3}}); parameter Op op(u = {{1, 2, 3}});
+            {component}
+        end M;
+    end P;""",
+        "P.M",
+    )
+    for name, size in sizes.items():
+        dim = _dim(flat, f"a.{name}")
+        assert isinstance(dim, ast.Node) if size is None else dim == size, name
+
+
 def test_generate_value_equations_variable():
     """Value modification on a plain variable becomes an equation (MLS 5.6.2 step 1.4)."""
     flat = _flatten_inline(
@@ -1004,6 +2406,23 @@ def test_generate_value_equations_variable():
     }
     assert "x" in eq_map, "Expected value equation for x"
     assert isinstance(eq_map["x"], ast.Primary) and eq_map["x"].value == 3.0
+
+
+def test_dimension_expression_adds_no_package_constant():
+    """An expression dimension with a package constant operand adds no flat symbol for it."""
+    flat = _flatten_inline(
+        """
+    partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+    package Two extends PM(nS = 2); end Two;
+    model Vol
+        replaceable package Medium = PM;
+        parameter Integer n = 3; Real P[n];
+        Real t[size(P, 1) + Medium.nS]; Real u[Medium.nX];
+    end Vol;
+    model M Vol v(redeclare package Medium = Two); end M;""",
+        "M",
+    )
+    assert sorted(flat.symbols) == ["v.Medium.nX", "v.P", "v.n", "v.t", "v.u"]
 
 
 def test_generate_value_equations_parameter_retained():
@@ -1282,6 +2701,523 @@ def test_redeclare_inherits_modification():
     assert "mac.port.m" in flat.symbols
     assert "mac.port.v" in flat.symbols
     assert "mac.port.flag" in flat.symbols
+
+
+@pytest.mark.parametrize(
+    "component, k, j",
+    [
+        ("Wrap w(redeclare model Pipe = Fast);", 3, 50),
+        ("Wrap2 w;", 3, 10),
+        ("Wrap2 w(redeclare model Pipe = Slow);", 3, 20),
+        ("Wrap w(redeclare model Pipe = Fast(k = 20));", 20, 50),
+        ("Wrap w(redeclare model Pipe = Fast, Pipe(j = 6));", 3, 6),
+        ("WrapU2 w(redeclare model Pipe = Fast);", 2, 50),
+        ("WrapL w(redeclare model Pipe = Fast);", 10, 50),
+        ("WrapI w(redeclare model Pipe = Fast(k = 6));", 2, 50),
+    ],
+    ids=[
+        "redeclared",
+        "default",
+        "two_levels",
+        "outer_modifier",
+        "element_modifier",
+        "own_first",
+        "long_class",
+        "inner_modifier",
+    ],
+)
+def test_nested_redeclare_keeps_declaration_modifiers(component, k, j):
+    """A class passed down as `redeclare model Pipe = Pipe` keeps its declaration's modifiers."""
+    flat = _flatten_inline(
+        f"""
+    package R
+        model Base parameter Real k = 1; parameter Real j = 10; end Base;
+        model Fast extends Base(k = 10, j = 50); end Fast;
+        model Slow extends Base(k = 0.5, j = 20); end Slow;
+        model Use replaceable model Pipe = Base; Pipe p; end Use;
+        model Use2 replaceable model Pipe = Base(k = 2); Pipe p; end Use2;
+        model Wrap
+            replaceable model Pipe = Base(k = 3);
+            Use u(redeclare model Pipe = Pipe);
+        end Wrap;
+        model WrapU2
+            replaceable model Pipe = Base(k = 3);
+            Use2 u(redeclare model Pipe = Pipe);
+        end WrapU2;
+        model WrapL
+            replaceable model Pipe
+                extends Base(k = 3);
+            end Pipe;
+            Use u(redeclare model Pipe = Pipe);
+        end WrapL;
+        model WrapI
+            replaceable model Pipe = Base;
+            Use u(redeclare model Pipe = Pipe(k = 2));
+        end WrapI;
+        model Wrap2
+            replaceable model Pipe = Base;
+            Wrap w(redeclare model Pipe = Pipe);
+        end Wrap2;
+        model M {component} end M;
+    end R;""",
+        "R.M",
+    )
+    prefix = "w.w.u.p." if component.startswith("Wrap2") else "w.u.p."
+    assert flat.symbols[prefix + "k"].value == k
+    assert flat.symbols[prefix + "j"].value == j
+
+
+def test_nested_redeclare_modifier_order():
+    """Outer modifiers override inner ones in a class passed down by redeclare (MLS 7.3.2)."""
+    flat = _flatten_inline(
+        """
+    package O
+        model Base
+            parameter Integer j = 10;
+            parameter Integer i = 100;
+            Real v[i];
+        end Base;
+        model Fast extends Base; end Fast;
+        model Use replaceable model Pipe = Base; Pipe p; end Use;
+        model Wrap
+            replaceable model Pipe = Base(j = 30, i = 300);
+            Use u(redeclare model Pipe = Pipe);
+        end Wrap;
+        model WrapE extends Wrap(Pipe(j = 31, i = 301)); end WrapE;
+        model Wrap2
+            replaceable model Pipe = Base;
+            Wrap w(redeclare model Pipe = Pipe(i = 5));
+        end Wrap2;
+        model Order
+            WrapE a(redeclare model Pipe = Fast(i = 302));
+            Wrap2 b(redeclare model Pipe = Fast(i = 8));
+        end Order;
+    end O;""",
+        "O.Order",
+    )
+    for prefix, j, i in (("a.u.p.", 31, 302), ("b.w.u.p.", 30, 5)):
+        assert flat.symbols[prefix + "j"].value == j
+        assert flat.symbols[prefix + "i"].value == i
+        (dim,) = flat.symbols[prefix + "v"].dimensions[-1]
+        assert isinstance(dim, ast.Primary) and dim.value == i
+
+
+@pytest.mark.parametrize("ht, h", [("HT2", 2), ("HT3", 3)])
+def test_nested_redeclare_keeps_declaration_redeclares(ht, h):
+    """A class passed down as `redeclare model Pipe = Pipe` keeps its declaration's redeclares."""
+    flat = _flatten_inline(
+        f"""
+    package T
+        model HT1 parameter Real h = 1; end HT1;
+        model HT2 parameter Real h = 2; end HT2;
+        model HT3 parameter Real h = 3; end HT3;
+        model BasePipe replaceable model HT = HT1; HT ht; end BasePipe;
+        model Comp replaceable model Pipe = BasePipe; Pipe p; end Comp;
+        model Wrap
+            replaceable model Pipe = BasePipe;
+            Pipe p0;
+            Comp c(redeclare model Pipe = Pipe);
+        end Wrap;
+        model M
+            Wrap w(redeclare model Pipe = BasePipe, Pipe(redeclare model HT = {ht}));
+        end M;
+    end T;""",
+        "T.M",
+    )
+    assert [flat.symbols[n].value for n in ("w.p0.ht.h", "w.c.p.ht.h")] == [h, h]
+
+
+def test_package_redeclared_to_itself_in_extends():
+    """`extends W(redeclare package Medium = Medium)` terminates and keeps the outer redeclare."""
+    flat = _flatten_inline(
+        """
+    package P
+        package PM constant Integer nS = 1; end PM;
+        package Two constant Integer nS = 2; end Two;
+        package Three constant Integer nS = 3; end Three;
+        model Comp replaceable package Medium = PM; Real x[Medium.nS]; end Comp;
+        model W
+            replaceable package Medium = Two;
+            Comp c(redeclare package Medium = Medium);
+        end W;
+        model F extends W(redeclare package Medium = Medium); end F;
+        model M F a; F b(redeclare package Medium = Three); end M;
+    end P;""",
+        "P.M",
+    )
+    assert [flat.symbols[n].dimensions[-1][0].value for n in ("a.c.x", "b.c.x")] == [2, 3]
+
+
+def test_nested_redeclare_function_call_independent_of_earlier_flatten():
+    """A redeclared package's function call in a binding does not depend on earlier flattens."""
+    ast_tree = parser.parse(
+        """
+    package F
+        partial package PM
+            replaceable partial function cp input Real x; output Real y; end cp;
+        end PM;
+        package Air extends PM;
+            redeclare function extends cp algorithm y := 1; end cp;
+        end Air;
+        package Wat extends PM;
+            redeclare function extends cp algorithm y := 2; end cp;
+        end Wat;
+        model Vol
+            replaceable package Medium = PM;
+            parameter Real c = Medium.cp(1.0);
+        end Vol;
+        model Pipe
+            replaceable package Medium = PM;
+            Vol v(redeclare package Medium = Medium);
+            parameter Real c = Medium.cp(1.0);
+        end Pipe;
+        model TopW Pipe p(redeclare package Medium = Wat); end TopW;
+        model TopA
+            Pipe p(redeclare package Medium = Air);
+            Pipe q(redeclare package Medium = Wat);
+        end TopA;
+    end F;"""
+    )
+    tree.flatten_instance(tree.instantiate(ast_tree, "F.TopW"))
+    flat = tree.flatten_instance(tree.instantiate(ast_tree, "F.TopA"))
+    names = ("p.v.c", "p.c", "q.v.c", "q.c")
+    operators = [flat.symbols[n].value.operator for n in names]
+    assert operators == ["F.Air.cp", "F.Air.cp", "F.Wat.cp", "F.Wat.cp"]
+
+
+@pytest.mark.parametrize("outer", ["package", "model"])
+def test_nested_class_constant_never_takes_default(outer):
+    """A constant of a class nested in a modified class never folds to its default."""
+    flat = _flatten_inline(
+        f"""
+    package L
+        partial {outer} PM
+            constant Integer nS = 1;
+            package Inner constant Integer a = nS + 1; end Inner;
+            record Rec constant Integer a = nS + 1; end Rec;
+            model Sub constant Integer a = nS + 1; end Sub;
+            constant Integer m = Inner.a;
+            constant Integer r = Rec.a;
+        end PM;
+        {outer} Two extends PM(nS = 2); end Two;
+        {outer} Three extends PM(nS = 3); end Three;
+        model Comp
+            replaceable {outer} Medium = PM;
+            Real A[Medium.Inner.a];
+            Real E[Medium.Rec.a];
+            Real F[Medium.Sub.a];
+            parameter Integer p = Medium.Inner.a;
+            Real C[p];
+            parameter Integer k = Medium.m;
+            Real D[k];
+            parameter Integer q = Medium.r;
+            Real G[q];
+            Real B[Medium.nS];
+        end Comp;
+        model M
+            Comp c2(redeclare {outer} Medium = Two);
+            Comp c3(redeclare {outer} Medium = Three);
+        end M;
+    end L;""",
+        "L.M",
+    )
+    for c, n in (("c2", 2), ("c3", 3)):
+        values = [_dim(flat, f"{c}.{x}") for x in "ACDEFG"]
+        values += [getattr(v, "value", v) for v in (flat.symbols[f"{c}.{x}"].value for x in "pkq")]
+        assert all(v == n + 1 or not isinstance(v, int) for v in values), (c, values)
+        assert _dim(flat, f"{c}.B") == n
+
+
+@pytest.mark.parametrize("kind", ["package", "record", "model"])
+def test_local_class_constant_never_takes_default(kind):
+    """A constant of a class local to a modified component never folds to its default."""
+    flat = _flatten_inline(
+        f"""
+    model M
+        model C
+            constant Integer n = 1;
+            {kind} Loc constant Integer a = n + 1; constant Integer b = 7; end Loc;
+            Real x[Loc.a];
+            Real y[Loc.b];
+        end C;
+        C c(n = 2);
+    end M;""",
+        "M",
+    )
+    dim = _dim(flat, "c.x")
+    assert dim == 3 or not isinstance(dim, int)
+    assert _dim(flat, "c.y") == 7
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("kind", ["package", "record"])
+def test_local_class_inherited_constant_never_takes_default(kind, wrapped):
+    """A constant that a local class inherits from a local class never folds to its default."""
+    base = f"{kind} BaseLoc constant Integer a = n + 1; end BaseLoc;"
+    if wrapped:
+        base = f"package Q {base} end Q;"
+    flat = _flatten_inline(
+        f"""
+    package S
+        model Base
+            constant Integer n = 1;
+            {base}
+            {kind} Loc extends {"Q." if wrapped else ""}BaseLoc; end Loc;
+            Real x[Loc.a];
+            parameter Integer k = Loc.a;
+        end Base;
+        model Sub extends Base(n = 5); end Sub;
+        model H replaceable Base b; end H;
+        partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package Two extends PM(nS = 2); end Two;
+        model V replaceable package Medium = PM; Real x[Medium.nX]; end V;
+        model P parameter Integer n = 1; package Medium = PM(nS = n); Real x[Medium.nX]; end P;
+        model M
+            Base b(n = 3);
+            Base c(n = 4);
+            Sub s;
+            H h(redeclare Base b(n = 6));
+            V v(redeclare package Medium = Two);
+            P p(n = 3);
+        end M;
+    end S;""",
+        "S.M",
+    )
+    for name, n in {"b": 3, "c": 4, "s": 5, "h.b": 6}.items():
+        for value in (_dim(flat, f"{name}.x"), flat.symbols[f"{name}.k"].value):
+            value = getattr(value, "value", value)
+            assert value == n + 1 or not isinstance(value, int), (name, value)
+    assert _dim(flat, "v.x") == 2
+    assert _dim(flat, "p.x") == 3
+
+
+@pytest.mark.parametrize("kind", ["package", "record"])
+@pytest.mark.parametrize(
+    "decls, own, ref, modifier",
+    [
+        ("", "constant Integer n = 1;", "n", "BL(n = {n})"),
+        ("package Cfg constant Integer n = 1; end Cfg;", "", "Cfg.n", "Cfg(n = {n})"),
+        ("replaceable package Med = PM;", "", "Med.nS", "redeclare package Med = P{n}"),
+    ],
+    ids=["own", "local_package", "redeclared_package"],
+)
+def test_local_class_inherited_constant_through_class(decls, own, ref, modifier, kind):
+    """An inherited local class constant naming a modified class never folds to its default."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        partial package PM constant Integer nS = 1; end PM;
+        package P3 extends PM(nS = 3); end P3;
+        package P4 extends PM(nS = 4); end P4;
+        model Base
+            {decls}
+            {kind} BL {own} constant Integer a = {ref} + 1; end BL;
+            {kind} Loc extends BL; end Loc;
+            Real x[Loc.a];
+            parameter Integer k = Loc.a;
+        end Base;
+        model M Base b({modifier.format(n=3)}); Base c({modifier.format(n=4)}); end M;
+    end S;""",
+        "S.M",
+    )
+    for name, n in {"b": 3, "c": 4}.items():
+        for value in (_dim(flat, f"{name}.x"), flat.symbols[f"{name}.k"].value):
+            value = getattr(value, "value", value)
+            assert value == n + 1 or not isinstance(value, int), (name, value)
+
+
+@pytest.mark.parametrize("evaluate_parameters", [False, True])
+@pytest.mark.parametrize("kind", ["model", "block"])
+@pytest.mark.parametrize("variability", ["constant", "parameter"])
+@pytest.mark.parametrize("value, offset", [("n", 0), ("n + 1", 1)])
+@pytest.mark.parametrize(
+    "decls, folds",
+    [
+        ("{n} package L = PM(nS = {value});", True),
+        ("{n} package L extends PM(nS = {value}); end L;", False),
+        ("package L = PM(nS = {value}); {n}", False),
+        ("package L = PM(nS = {value}); extends B;", False),
+    ],
+    ids=["short", "extends", "later", "inherited"],
+)
+def test_local_package_modifier_never_takes_default(
+    decls, folds, value, offset, variability, kind, evaluate_parameters
+):
+    """A local package modifier naming a modified symbol never takes that symbol's default."""
+    n = f"{variability} Integer n = 1;"
+    ast_tree = parser.parse(
+        f"""
+    package S
+        partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        partial {kind} B {n} end B;
+        {kind} W
+            {decls.format(n=n, value=value)}
+            Real x[L.nX]; parameter Integer k = L.nX; Real z = L.nX;
+        end W;
+        model E extends W(n = 7); end E;
+        model M W a(n = 3); W b(n = 5); E e; end M;
+    end S;"""
+    )
+    instance = tree.instantiate(ast_tree, "S.M")
+    flat = tree.flatten_instance(instance, evaluate_parameters=evaluate_parameters)
+    z_values = {eq.left.name: eq.right for eq in flat.equations}
+    for name, modified in {"a": 3, "b": 5, "e": 7}.items():
+        values = [_dim(flat, f"{name}.x"), flat.symbols[f"{name}.k"].value, z_values[f"{name}.z"]]
+        for found in (getattr(v, "value", v) for v in values):
+            assert found == modified + offset or not (folds or isinstance(found, int)), name
+
+
+@pytest.mark.parametrize(
+    "local",
+    ["package L = PM(nS = {0});", "package L extends PM(nS = {0}); end L;"],
+    ids=["short", "extends"],
+)
+@pytest.mark.parametrize(
+    "kind, decls, ref, modifier",
+    [
+        ("class", "constant Integer n = 1;", "n", "n = {n}"),
+        ("model", "extends B;", "n", "n = {n}"),
+        ("model", "Rc r;", "r.n", "r(n = {n})"),
+        ("model", "package C constant Integer n = 1; end C;", "C.n", "C(n = {n})"),
+        ("model", "replaceable package Med = PM;", "Med.nS", "redeclare package Med = P{n}"),
+    ],
+    ids=["class", "partial_class", "record_member", "local_package", "redeclared_package"],
+)
+def test_local_package_modifier_through_instance_element(kind, decls, ref, modifier, local):
+    """A local package modifier naming part of the instance never takes a declared default."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        partial package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        package P3 extends PM(nS = 3); end P3;
+        package P4 extends PM(nS = 4); end P4;
+        partial class B constant Integer n = 1; end B;
+        record Rc constant Integer n = 1; end Rc;
+        {kind} W
+            {decls} {local.format(ref)}
+            Real x[L.nX]; parameter Integer k = L.nX; Real z = L.nX;
+        end W;
+        model M W a({modifier.format(n=3)}); W b({modifier.format(n=4)}); end M;
+    end S;""",
+        "S.M",
+    )
+    z_values = {eq.left.name: eq.right for eq in flat.equations}
+    for name, modified in {"a": 3, "b": 4}.items():
+        values = [_dim(flat, f"{name}.x"), flat.symbols[f"{name}.k"].value, z_values[f"{name}.z"]]
+        for found in (getattr(v, "value", v) for v in values):
+            assert found == modified or not isinstance(found, int), name
+
+
+def test_constant_of_other_class_in_binding():
+    """Bindings to a constant of an unrelated model or package keep its value."""
+    flat = _flatten_inline(
+        """
+    package S
+        model O constant Integer c = 4; end O;
+        package Q constant Integer c = 6; end Q;
+        package PM constant Integer nS = 1; constant Integer nX = nS; end PM;
+        model T
+            Real y[p]; parameter Integer p = O.c; Real x[p];
+            package L = PM(nS = Q.c); Real z[L.nX];
+            Real u[a]; constant Integer a = O.c;
+            package L2 = PM(nS = S.O.c); Real v[L2.nX];
+            package L3 extends PM(nS = .S.O.c); end L3; Real w[L3.nX];
+        end T;
+    end S;""",
+        "S.T",
+    )
+    assert flat.symbols["p"].value == 4
+    assert [_dim(flat, name) for name in "yxzuvw"] == [4, 4, 6, 4, 4, 4]
+
+
+def test_nested_class_literal_constant():
+    """A literal constant of a class nested in a redeclared package keeps its modified value."""
+    flat = _flatten_inline(
+        """
+    package N
+        package Inner constant Integer nS = 1; end Inner;
+        package Inner2 extends Inner(nS = 2); end Inner2;
+        package Inner3 constant Integer nS = 3; end Inner3;
+        package PM
+            constant Integer q = 1;
+            replaceable package Sub = Inner;
+            record Rec constant Integer n = 6; constant Integer p = q; end Rec;
+        end PM;
+        package P2 extends PM(redeclare package Sub = Inner2); end P2;
+        package P3 extends PM(redeclare package Sub = Inner3); end P3;
+        package P5 extends PM(Sub(nS = 5), q = 5); end P5;
+        package P6 constant Integer j = 5; extends PM(Sub(nS = j)); end P6;
+        model B0 replaceable package Medium = PM; end B0;
+        model B1 extends B0;
+            Real x[Medium.Sub.nS]; Real y[Medium.Rec.n]; parameter Integer k = Medium.Sub.nS;
+            Real z[Medium.Rec.p];
+        end B1;
+        model B2 extends B1; end B2;
+        model M
+            B1 a;
+            B1 b(redeclare package Medium = P2);
+            B1 c(redeclare package Medium = P3);
+            B1 d(redeclare package Medium = P5);
+            B2 e(redeclare package Medium = P2);
+            B2 f(redeclare package Medium = P3);
+            B2 g(redeclare package Medium = P5);
+            B1 h(redeclare package Medium = P6);
+            B2 i(redeclare package Medium = P6);
+        end M;
+    end N;""",
+        "N.M",
+    )
+    expected = {"a": 1, "b": 2, "c": 3, "d": 5, "e": 2, "f": 3, "g": 5}
+    assert {c: _dim(flat, f"{c}.x") for c in expected} == expected
+    for name in ("k", "Medium.Sub.nS"):
+        values = {c: flat.symbols[f"{c}.{name}"].value for c in expected}
+        assert {c: getattr(v, "value", v) for c, v in values.items()} == expected
+    assert [_dim(flat, f"{c}.y") for c in expected] == [6] * 7
+    # A binding that is not a literal stays symbolic instead of taking the default 1
+    assert [str(_dim(flat, f"{c}.z")) for c in "dg"] == ["Medium.Rec.p"] * 2
+    assert [str(_dim(flat, f"{c}.x")) for c in "hi"] == ["Medium.Sub.nS"] * 2
+
+
+def test_redeclared_package_scope_instantiated_once(monkeypatch):
+    """Each redeclared package is instantiated once for the names looked up in it."""
+    instantiate_class = tree._flattening._instantiate_class
+    scopes = []
+
+    def count(scope, *args, **kwargs):
+        scopes.append(scope)
+        return instantiate_class(scope, *args, **kwargs)
+
+    monkeypatch.setattr(tree._flattening, "_instantiate_class", count)
+    flat = _flatten_inline(
+        """
+    package P
+        package Base
+            constant Integer n = 2;
+            constant Real a = 1;
+            constant Real b = a + 1;
+            constant Real c = b + a;
+        end Base;
+        package Air extends Base(a = 3); end Air;
+        package Wat extends Base(n = 3, a = 5); end Wat;
+        model Vol
+            replaceable package Medium = Base;
+            parameter Real p1 = Medium.b;
+            parameter Real p2 = Medium.c;
+            Real x[Medium.n];
+        end Vol;
+        model Pipe
+            replaceable package Medium = Base;
+            Vol v1(redeclare package Medium = Medium);
+            Vol v2(redeclare package Medium = Medium);
+        end Pipe;
+        model M Pipe p(redeclare package Medium = Air); Vol w(redeclare package Medium = Wat); end M;
+    end P;""",
+        "P.M",
+    )
+    values = [(flat.symbols[f"{c}.p1"].value, flat.symbols[f"{c}.p2"].value) for c in ("p.v1", "w")]
+    assert values == [(4, 7), (6, 11)]
+    assert [_dim(flat, f"{c}.x") for c in ("p.v1", "p.v2", "w")] == [2, 2, 3]
+    assert max(sum(s is scope for s in scopes) for scope in scopes) == 1
 
 
 def test_clock_builtin_type():
@@ -2394,6 +4330,73 @@ def test_range_values_zero_step():
         tree.range_values(1, 0, 3)
 
 
+def test_dimension_using_type_alias_parameter_keeps_declaration():
+    """A parameter of an alias type used in an earlier dimension is flattened normally."""
+    flat = _flatten_inline(
+        """
+        model A
+          type Count = Integer;
+          Real x[n + 1];
+          parameter Count n = 2;
+        end A;
+        """,
+        "A",
+    )
+    assert "parameter" in flat.symbols["n"].prefixes
+    assert flat.symbols["n"].value == 2
+    assert _dim(flat, "x") == 3
+
+
+def test_dimension_using_record_array_member_keeps_outer_dimensions():
+    """A record array member named in an earlier dimension keeps the array's dimensions."""
+    flat = _flatten_inline(
+        """
+        model B
+          record P
+            Real y[2];
+          end P;
+          Real x[size(p.y, 1)];
+          P p[3];
+        end B;
+        """,
+        "B",
+    )
+    dims = range(len(flat.symbols["p.y"].dimensions))
+    assert [_dim(flat, "p.y", axis) for axis in dims] == [3, 2]
+
+
+@pytest.mark.parametrize("air, size", [("Air", 2), ("Moist", 3)])
+def test_redeclared_component_drops_replaced_class_constants(air, size):
+    """Equations and dimensions of a redeclared component use the same package constant."""
+    flat = _flatten_inline(
+        f"""
+    package V
+        package PM
+            constant String names[:] = {{"a"}};
+            final constant Integer nX = size(names, 1);
+        end PM;
+        package Air extends PM(names = {{"w", "a"}}); end Air;
+        package Moist extends PM(names = {{"w", "a", "c"}}); end Moist;
+        partial model PartialVol
+            replaceable package Medium = PM;
+            Real X[Medium.nX];
+            Real q;
+        end PartialVol;
+        model Vol extends PartialVol; equation q = Medium.nX; end Vol;
+        model Kept
+            replaceable package Medium = PM;
+            replaceable PartialVol vol(redeclare package Medium = Medium);
+        end Kept;
+        model M Kept k(redeclare package Medium = {air}, redeclare Vol vol); end M;
+    end V;""",
+        "V.M",
+    )
+    (equation,) = flat.equations
+    assert _dim(flat, "k.vol.X") == size
+    assert flat.symbols[equation.right.name].value.value == size
+    assert [s.value.value for n, s in flat.symbols.items() if n.endswith("nX")] == [size]
+
+
 def test_tree_walker_extends_cycle():
     """The walker skips the extends clause's back-reference to its enclosing class."""
 
@@ -2415,6 +4418,29 @@ def test_tree_walker_extends_cycle():
     listener = Collector()
     tree.TreeWalker().walk(listener, instance.symbols["b"])
     assert [e.component.name for e in listener.extends] == ["A"]
+
+
+def test_instance_symbol_attribute_count():
+    """A fresh InstanceSymbol stays under CPython's 30-key compact instance dict"""
+    from pymoca.tree.instance import InstanceSymbol
+
+    symbol = InstanceSymbol()
+    assert len(vars(symbol)) <= 29
+    assert (symbol.redeclared_by, symbol.constrained, symbol.constraining_clause) == (
+        None,
+        False,
+        None,
+    )
+
+    # A set value survives copying and does not leak to the class default
+    symbol.constrained = True
+    symbol.constraining_clause = ast.ConstrainingClause()
+    for copied in (pickle.loads(pickle.dumps(symbol)), copy.deepcopy(symbol), symbol.clone()):
+        assert copied.constrained is True
+        assert isinstance(copied.constraining_clause, ast.ConstrainingClause)
+    assert InstanceSymbol().constrained is False
+    assert len(vars(ast.Symbol())) <= 24
+    assert len(vars(ast.Class())) <= 21
 
 
 if __name__ == "__main__":
