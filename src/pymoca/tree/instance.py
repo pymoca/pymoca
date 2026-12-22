@@ -36,6 +36,8 @@ class InstanceElement:
 
     # Rarely set, so class defaults keep instance dicts small
     redeclared_by: ast.ClassModificationArgument | None = None
+    # Redeclared where constraining-clause modifiers apply
+    constrained = False
 
     def __init__(
         self,

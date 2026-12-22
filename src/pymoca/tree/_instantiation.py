@@ -1176,7 +1176,7 @@ def _clause_modified_names(
 
     Declaration modifiers of these names still apply to replacements despite a clause.
     """
-    # TODO: Return none once the clause's own modifiers are applied to replacements
+    # TODO: Remove with _has_constraining_modifiers once clause modifiers apply to replacements
     clause = declaration.constraining_clause
     clause_mod = clause.class_modification if clause else None
     return {_modified_name(arg) for arg in clause_mod.arguments} if clause_mod else set()
@@ -1211,6 +1211,19 @@ def _short_class_modifiers(
             if class_mod:
                 args.extend(class_mod.arguments)
     return [arg for arg in args if not _hidden_by_clause(element.ast_ref, arg, passed_names)]
+
+
+def _has_constraining_modifiers(
+    element: InstanceElement, redeclares: list[ast.ClassModificationArgument] | None = None
+) -> bool:
+    """Return whether element is declared or redeclared with a modified constraining clause."""
+    if getattr(element, "constrained", False):
+        return True
+    declarations = [getattr(element, "ast_ref", None)]
+    for redeclare in redeclares or []:
+        value = redeclare.value
+        declarations += value.symbol_list if isinstance(value, ast.ComponentClause) else [value]
+    return any(_clause_modified_names(d) for d in declarations if d is not None)
 
 
 def _find_redeclare_class(
@@ -1272,6 +1285,8 @@ def _apply_redeclares(
         redeclare_name = redeclare.type
 
     redeclare_class = _find_redeclare_class(scope_class, redeclare_name, guard)
+    # MLS 7.3.2: constraining-clause modifiers apply in any subsequent redeclaration
+    element.constrained = _has_constraining_modifiers(element, redeclares)
     element.redeclared_by = apply_redeclare
     # A class redeclared by an outer modification (`Medium = Medium`) stands for its replacement
     stepped_over: list[
@@ -1288,6 +1303,7 @@ def _apply_redeclares(
         outer = pending[-1] if pending else redeclare_class.redeclared_by
         if outer is None or not isinstance(outer.value, ast.ShortClassDefinition):
             break
+        element.constrained |= _has_constraining_modifiers(redeclare_class, pending)
         # MLS 7.3.2: the stepped-over declaration's modifiers apply to its replacement
         env_args = redeclare_class.modification_environment.arguments
         outer_mod = outer.value.class_modification
@@ -1308,6 +1324,8 @@ def _apply_redeclares(
     passed_names = _clause_modified_names(
         getattr(redeclare_class, "ast_ref", None) or redeclare_class
     )
+    # MLS 7.3.2: the final replacement's own clause counts too
+    element.constrained |= bool(passed_names)
     for stepped_class, outer_redeclare, args in reversed(stepped_over):
         passed_names |= _clause_modified_names(outer_redeclare)
         outer_args += _short_class_modifiers(stepped_class, passed_names) + args
