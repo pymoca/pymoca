@@ -91,17 +91,21 @@ def parse_all(
         return [], []
     if not ast:
         ast = pymoca.ast.Tree(name="ModelicaTree")
+    from pymoca.parser import text_cache
+
     error_files = []
-    for path in files:
-        try:
-            file_ast = parse_file(path)
-        except NotImplementedError as exc:
-            log.debug("Skipping %s: %s", path, exc)
-            continue
-        if file_ast:
-            ast.extend(file_ast)
-        else:
-            error_files.append(path)
+    # One cache connection for all files
+    with text_cache():
+        for path in files:
+            try:
+                file_ast = parse_file(path)
+            except NotImplementedError as exc:
+                log.debug("Skipping %s: %s", path, exc)
+                continue
+            if file_ast:
+                ast.extend(file_ast)
+            else:
+                error_files.append(path)
     return files, error_files
 
 

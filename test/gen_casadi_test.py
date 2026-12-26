@@ -4,6 +4,7 @@ Modelica parse Tree to AST tree.
 """
 
 import glob
+import logging
 import math
 import os
 import pickle
@@ -1198,6 +1199,23 @@ def test_cache_invalid_pymoca_version():
         model = transfer_model(tmpdir, "Spring", dict(options))
         assert not isinstance(model, CachedModel)
         assert isinstance(transfer_model(tmpdir, "Spring", dict(options)), CachedModel)
+
+
+def test_compiled_cache_ignores_text_cache_options(tmp_path):
+    _, options = _build_spring_cache(str(tmp_path))
+    options.update(text_cache=False, text_cache_folder=tmp_path / "elsewhere")
+    assert isinstance(transfer_model(str(tmp_path), "Spring", options), CachedModel)
+
+
+def test_codegen_takes_precedence_over_cache(monkeypatch, caplog):
+    import pymoca.backends.casadi.api as api
+
+    seen = {}
+    monkeypatch.setattr(api, "load_model", lambda folder, name, options: seen.update(options))
+    with caplog.at_level(logging.WARNING, logger="pymoca"):
+        transfer_model("unused", "M", {"cache": True, "codegen": True})
+    assert seen["codegen"] and not seen["cache"]
+    assert "Code generation will take precedence" in caplog.text
 
 
 def test_cache_invalid_options():

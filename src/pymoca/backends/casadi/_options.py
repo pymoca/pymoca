@@ -12,6 +12,8 @@ def _get_default_options():
         "verbose": False,
         "check_balanced": True,
         "mtime_check": True,
+        "text_cache": True,
+        "text_cache_folder": None,
         "cache": False,
         "codegen": False,
         "expand_mx": False,
