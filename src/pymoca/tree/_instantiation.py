@@ -210,6 +210,12 @@ def _instantiate_class(
         classes_source = (
             list(orig_class.classes.values()) if reuse_orig else list(from_class.classes.values())
         )
+        # An element can be declared more than once, here or in extends (MLS 7.1)
+        shared_args = [
+            arg
+            for arg in modification_environment.arguments
+            if _applies_to_duplicates(arg, from_class)
+        ]
         for class_ in classes_source:
             _create_partial_instance(
                 class_,
@@ -236,6 +242,7 @@ def _instantiate_class(
             guard=guard,
             opts=opts,
             target_state=InstantiationState.PARTIAL,
+            shared_args=shared_args,
         )
 
     new_class.instantiation_state = InstantiationState.PARTIAL
@@ -497,8 +504,12 @@ def _instantiate_extends_list(
     guard: RecursionGuard,
     opts: LookupOptions,
     target_state: InstantiationState = InstantiationState.FULL,
+    shared_args: list[ast.ClassModificationArgument] | None = None,
 ) -> list[InstanceClass]:
-    """Instantiate extends in given list either partially for name lookup or fully"""
+    """Instantiate extends in given list either partially for name lookup or fully
+
+    Every extends gets all shared_args. Other arguments go to the first one that uses them.
+    """
 
     # Nothing to do, just return instead of wasting time below
     if not extends_list:
@@ -527,10 +538,15 @@ def _instantiate_extends_list(
     _check_extends_rules(extends_partially_instantiated, extends_refs, parent_instance)
 
     extends_list_instantiated = []
+    shared_args = shared_args or []
     for extends in extends_partially_instantiated:
+        unused = modification_environment.arguments
+        extends_environment = ast.ClassModification(
+            arguments=[arg for arg in unused if arg not in shared_args] + shared_args
+        )
         extends_instance = _instantiate_class(
             extends,
-            modification_environment,
+            extends_environment,
             parent_instance,
             guard=guard,
             opts=opts,
@@ -538,6 +554,9 @@ def _instantiate_extends_list(
             target_state=target_state,
         )
         extends_list_instantiated.append(extends_instance)
+        modification_environment.arguments = [
+            arg for arg in extends_environment.arguments if arg in unused or arg not in shared_args
+        ]
 
     return extends_list_instantiated
 
@@ -1114,6 +1133,17 @@ def _modified_name(arg: ast.ClassModificationArgument) -> str:
     if isinstance(arg.value, ast.ComponentClause):
         return arg.value.symbol_list[0].name
     return arg.value.name
+
+
+def _applies_to_duplicates(arg: ast.ClassModificationArgument, class_: ast.Class) -> bool:
+    """Return whether arg also applies to inherited elements with the name it modifies in class_."""
+    if isinstance(arg.value, ast.ElementModification):
+        # A redeclare element replaces the inherited one, which can lack the modified members
+        name = arg.value.component.name
+        symbol = class_.symbols.get(name)
+        return name not in class_.classes and not (symbol and symbol.redeclare)
+    # TODO: Include component redeclares once a duplicate keeps its prefixes and dimensions
+    return isinstance(arg.value, ast.ShortClassDefinition)
 
 
 def _modifiers(node) -> list[ast.ClassModificationArgument]:
