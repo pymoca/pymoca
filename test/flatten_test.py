@@ -1540,6 +1540,24 @@ def test_user_defined_enum_flatten():
     assert not any(name.startswith("e.") for name in flat.symbols)
 
 
+@pytest.mark.parametrize("alias", ["F", "G"])
+def test_enumeration_alias_component(alias):
+    """A component whose type is an alias of an enumeration is one symbol (MLS 4.5.1)."""
+    flat = _flatten_inline(
+        f"""
+    package P
+        type E = enumeration(a, b);
+        type F = E;
+        type G = F;
+        model M parameter {alias} f = E.b; end M;
+    end P;""",
+        "P.M",
+    )
+    assert set(flat.symbols) == {"f"}
+    assert flat.symbols["f"].prefixes == ["parameter"]
+    assert flat.symbols["f"].value.name == "P.E.b"
+
+
 def test_builtin_enum_literals_are_enumeration_literals():
     """Builtin enum types (StateSelect) use EnumerationLiteral with ordinals."""
     ast_tree = ast.Tree()
