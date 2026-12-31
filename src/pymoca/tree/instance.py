@@ -36,6 +36,8 @@ class InstanceElement:
 
     # Rarely set, so class defaults keep instance dicts small
     redeclared_by: ast.ClassModificationArgument | None = None
+    # Lacks outer modifiers or a record binding, so its values can be unmodified defaults
+    incomplete = False
 
     def __init__(
         self,

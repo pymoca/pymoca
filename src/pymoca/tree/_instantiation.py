@@ -1175,10 +1175,25 @@ def _replacement_modifiers(
     ]
 
 
+def _enclosing_instance(scope: ast.Class, node: InstanceElement | InstanceTree) -> ast.Class:
+    """Return the instance of scope that encloses node, or scope itself if none does."""
+    if isinstance(scope, InstanceClass) and scope.instantiation_state < InstantiationState.FULL:
+        enclosing: InstanceElement | InstanceTree | None = node
+        while enclosing is not None:
+            if isinstance(enclosing, InstanceClass) and enclosing.ast_ref is scope.ast_ref:
+                return enclosing
+            enclosing = getattr(enclosing, "parent_instance", None)
+    return scope
+
+
 def _find_redeclare_class(
-    scope: ast.Class, name: str | ast.ComponentRef, guard: RecursionGuard
+    scope: ast.Class,
+    name: str | ast.ComponentRef,
+    node: InstanceElement | InstanceTree,
+    guard: RecursionGuard,
 ) -> ast.Class | ast.Symbol:
-    """Look up the class named by a redeclare in scope."""
+    """Look up the class named by a redeclare in scope, or in the instance of scope around node."""
+    scope = _enclosing_instance(scope, node)
     # instantiate_in_place=False avoids partial instantiation of the whole package hierarchy
     found = _find_name(scope, name, guard, LookupOptions(instantiate_in_place=False))
     if found is None:
@@ -1232,7 +1247,11 @@ def _apply_redeclares(
     else:  # ast.ComponentClause
         redeclare_name = redeclare.type
 
-    redeclare_class = _find_redeclare_class(scope_class, redeclare_name, guard)
+    parent_instance = element.parent_instance
+    assert parent_instance is not None
+    redeclare_class = _find_redeclare_class(scope_class, redeclare_name, parent_instance, guard)
+    if getattr(redeclare_class, "full_instance_name", None) == element.full_instance_name:
+        element.incomplete = True  # Found only itself, without outer modifiers
     element.redeclared_by = apply_redeclare
     # A class redeclared by an outer modification (`Medium = Medium`) stands for its replacement
     outer_args: list[ast.ClassModificationArgument] = []
@@ -1256,7 +1275,7 @@ def _apply_redeclares(
             + outer_args
         )
         redeclare_class = _find_redeclare_class(
-            outer.scope, outer.value.component, guard  # type: ignore[arg-type]
+            outer.scope, outer.value.component, parent_instance, guard  # type: ignore[arg-type]
         )
     if isinstance(redeclare_class, ast.Symbol):
         if_symbol_msg = " type" if isinstance(element, ast.Symbol) else ""

@@ -1002,14 +1002,14 @@ def test_redeclared_model_declaration_modifiers(clause, redeclares, k, n):
 @pytest.mark.parametrize(
     "model, name, u, n, sizes",
     [
-        ("Pass", "c.h", True, 2, {"2"}),
-        ("PassTwice", "p.c.h", True, 2, {"2"}),
-        ("PassMiddle", "p.c.h", True, 2, {"2", "n"}),
-        ("PassComponent", "c.h", True, 2, {"2", "n"}),
-        ("Redeclared", "p.c.h", True, 2, {"2", "n"}),
+        ("Pass", "c.h", True, 2, {"2", "c.h.n"}),
+        ("PassTwice", "p.c.h", True, 2, {"2", "p.c.h.n"}),
+        ("PassMiddle", "p.c.h", True, 2, {"2", "p.c.h.n"}),
+        ("PassComponent", "c.h", True, 2, {"2", "c.h.n"}),
+        ("Redeclared", "p.c.h", True, 2, {"2", "p.c.h.n"}),
         ("Direct", "c.h", None, 1, {"1"}),
-        ("DirectClause", "c.h", True, 2, {"2", "n"}),
-        ("MiddleClause", "p.c.h", True, 2, {"2", "n"}),
+        ("DirectClause", "c.h", True, 2, {"2", "c.h.n"}),
+        ("MiddleClause", "p.c.h", True, 2, {"2", "p.c.h.n"}),
         ("InnermostWins", "o.i.c.h", True, 3, {"3"}),
     ],
 )
