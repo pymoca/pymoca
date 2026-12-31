@@ -14,6 +14,7 @@ from conftest_parse import (
     redeclare_expect,
 )
 
+from pymoca import ast
 from pymoca import parser
 from pymoca import tree
 
@@ -510,6 +511,42 @@ def test_redeclare_qualified_type_name():
 
     assert "src.offset" in flat.symbols
     assert flat.symbols["src.offset"].value == 1.0
+
+
+@pytest.mark.parametrize(
+    "model, symbol, value",
+    [
+        ("Component", "c.r.k", "c.a * c.b"),
+        ("ShortClass", "c.h.k", "c.a * c.b"),
+        ("Subscript", "c.r.k", "c.v[2]"),
+        ("Nested", "c.s.r.k", "c.a * c.b"),
+    ],
+)
+def test_redeclare_modifier_resolves_in_modifier_scope(model, symbol, value):
+    """A modifier inside a redeclare names elements of the enclosing class (MLS 7.2.4)."""
+    flat = _flatten_inline(
+        f"""
+    package S
+        model R0 parameter Real k = 0; end R0;
+        model R extends R0; end R;
+        model Base
+            replaceable model H = R0; H h; replaceable R0 r; parameter Real a = 1;
+            parameter Real b = 2; parameter Real v[2] = {{3, 4}};
+        end Base;
+        model Sub replaceable R0 r; end Sub;
+        model Component extends Base(redeclare R r(k = a * b)); end Component;
+        model ShortClass extends Base(redeclare model H = R(k = a * b)); end ShortClass;
+        model Subscript extends Base(redeclare R r(k = v[2])); end Subscript;
+        model Nested extends Base; Sub s(redeclare R r(k = a * b)); end Nested;
+        model M {model} c; end M;
+    end S;""",
+        "S.M",
+    )
+    k = flat.symbols[symbol].value
+    if isinstance(k, ast.Expression):
+        assert f"{k.operands[0]} {k.operator} {k.operands[1]}" == value
+    else:
+        assert k.name == "c.v" and k.indices[-1][0].value == 2
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ Entry: instantiate(class_tree, class_name) → _instantiate_class()
 from __future__ import annotations
 
 import copy
-from typing import cast
+from typing import Any, cast
 
 from . import (
     InstantiationError,
@@ -324,87 +324,35 @@ def _update_class_modification_scopes(
             scope = scope.parent
         return scope
 
-    def update_nested_args(
-        args: list[ast.ClassModificationArgument],
-        scope: ast.Class | InstanceClass,
+    def scoped_args(
+        mod: ast.ClassModification | None, scope: InstanceClass
     ) -> list[ast.ClassModificationArgument]:
-        """Recursively update scopes of nested ClassModification args.
+        """Return copies of the arguments of mod, nested ones included, with instance scopes."""
+        args = []
+        for arg in mod.arguments if mod else []:
+            if not isinstance(arg.scope, InstanceClass):
+                arg = copy.copy(arg)
+                arg.scope = resolve_scope(arg.scope, scope)
+                if isinstance(arg.scope, InstanceClass):
+                    arg.value = scoped_value(arg.value, arg.scope)
+            args.append(arg)
+        return args
 
-        Inner args inside ``Temperature(min=T_min, max=T_max)`` keep the raw
-        AST class scope set at parse time.  When the outer arg's scope is
-        updated to an InstanceClass, we must update the inner args too so
-        that _resolve_name can skip the parent_instance walk (which may fail
-        for cached type instantiations with broken parent chains).
+    def scoped_value(value: Any, scope: InstanceClass) -> Any:
+        if isinstance(value, ast.ClassModification):
+            return ast.ClassModification(arguments=scoped_args(value, scope))
+        if isinstance(value, ast.ElementModification):
+            value = copy.copy(value)
+            value.modifications = [scoped_value(sub, scope) for sub in value.modifications]
+        elif isinstance(value, ast.ComponentClause):
+            value = copy.copy(value)
+            value.symbol_list = [scoped_value(symbol, scope) for symbol in value.symbol_list]
+        elif isinstance(value, (ast.ShortClassDefinition, ast.Symbol)):
+            value = copy.copy(value)
+            value.class_modification = scoped_value(value.class_modification, scope)
+        return value
 
-        Returns the original list unchanged if no updates were needed.
-        """
-        if not isinstance(scope, InstanceClass):
-            return args
-        updated = []
-        any_changed = False
-        for arg in args:
-            if isinstance(arg.scope, InstanceClass):
-                updated.append(arg)
-                continue
-            arg_scope = resolve_scope(arg.scope, scope)
-            new_arg = copy.copy(arg)
-            new_arg.scope = arg_scope
-            # Recurse into nested ClassModifications (e.g. T(min=a, max=b) inside outer mod)
-            if isinstance(arg.value, ast.ElementModification):
-                inner_scope = arg_scope if isinstance(arg_scope, InstanceClass) else scope
-                new_mods = []
-                sub_changed = False
-                for sub in arg.value.modifications:
-                    if isinstance(sub, ast.ClassModification) and sub.arguments:
-                        new_sub_args = update_nested_args(sub.arguments, inner_scope)
-                        if new_sub_args is not sub.arguments:
-                            new_sub = copy.copy(sub)
-                            new_sub.arguments = new_sub_args
-                            new_mods.append(new_sub)
-                            sub_changed = True
-                            continue
-                    new_mods.append(sub)
-                if sub_changed:
-                    new_value = copy.copy(arg.value)
-                    new_value.modifications = new_mods
-                    new_arg.value = new_value
-            updated.append(new_arg)
-            any_changed = True
-        return updated if any_changed else args
-
-    scoped_mod_args = []
-    for arg in element.class_modification.arguments if element.class_modification else []:
-        if isinstance(arg.scope, InstanceClass):
-            # Already done
-            scoped_mod_args.append(arg)
-            continue
-        scope = resolve_scope(arg.scope, current_scope)
-        # Make a copy so we don't change original AST or same arg used elsewhere
-        new_arg = copy.copy(arg)
-        new_arg.scope = scope
-        # Also update scopes of any nested ClassModification args so that
-        # _resolve_name (called during flattening) can locate the scope InstanceClass
-        # without relying on the parent_instance chain (which may be stale for
-        # type-cache shallow clones).
-        if isinstance(arg.value, ast.ElementModification) and isinstance(scope, InstanceClass):
-            inner_scope = scope
-            new_mods = []
-            changed = False
-            for sub in arg.value.modifications:
-                if isinstance(sub, ast.ClassModification) and sub.arguments:
-                    new_sub_args = update_nested_args(sub.arguments, inner_scope)
-                    if new_sub_args is not sub.arguments:
-                        new_sub = copy.copy(sub)
-                        new_sub.arguments = new_sub_args
-                        new_mods.append(new_sub)
-                        changed = True
-                        continue
-                new_mods.append(sub)
-            if changed:
-                new_value = copy.copy(arg.value)
-                new_value.modifications = new_mods
-                new_arg.value = new_value
-        scoped_mod_args.append(new_arg)
+    scoped_mod_args = scoped_args(element.class_modification, current_scope)
     if scoped_mod_args or isinstance(element, ast.ExtendsClause):
         element = copy.copy(element)
         element.class_modification = ast.ClassModification(arguments=scoped_mod_args)
