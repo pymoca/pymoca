@@ -113,6 +113,7 @@ def _instantiate_class(
         not isinstance(orig_class, InstanceClass)
         or orig_class.name not in parent_instance.classes
         or modification_environment.arguments
+        or not update_parent_instance
     ):
         new_class = cast(
             InstanceClass,

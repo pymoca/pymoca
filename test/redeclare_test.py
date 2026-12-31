@@ -752,6 +752,37 @@ def test_redeclared_builtin_component():
     assert [flat.symbols[f"s.{name}"].min for name in "xyz"] == [1, 1, 2]
 
 
+def test_redeclared_local_class_reaches_every_component():
+    """A redeclared local class is the type of all its components, modified or not (MLS 7.3)."""
+    flat = _flatten_inline(
+        """
+    package S
+        model I parameter Real n = 1; end I;
+        model C extends I; parameter Real c = 8; end C;
+        model H replaceable model L = I; L a; L b(n = 3); end H;
+        model M H h(redeclare model L = C); end M;
+    end S;""",
+        "S.M",
+    )
+    values = {name: symbol.value for name, symbol in flat.symbols.items()}
+    assert values == {"h.a.n": 1, "h.a.c": 8, "h.b.n": 3, "h.b.c": 8}
+
+
+def test_local_class_modifiers_reach_every_component():
+    """An unmodified component does not use up the modifiers of a local class (MLS 7.2.4)."""
+    flat = _flatten_inline(
+        """
+    package S
+        model Q parameter Real r = 0; end Q;
+        model P extends Q; parameter Real m; end P;
+        model M model L = P(m = 1); L a; L b(r = 2); L c; L d(r = 3); end M;
+    end S;""",
+        "S.M",
+    )
+    assert {flat.symbols[f"{name}.m"].value for name in "abcd"} == {1}
+    assert [flat.symbols[f"{name}.r"].value for name in "abcd"] == [0, 2, 0, 3]
+
+
 def test_redeclared_builtin_component_used_before_declaration():
     """A redeclared parameter named by an earlier declaration keeps its prefix (MLS 7.3)."""
     flat = _flatten_inline(
