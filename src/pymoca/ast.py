@@ -531,6 +531,9 @@ class Symbol(Node):
         "displayUnit",
     ]
 
+    # Rarely set, so a class default keeps instance dicts small
+    constraining_clause: ConstrainingClause | None = None
+
     def __init__(self, **kwargs):
         # pylint: disable=invalid-name
         self.name: str = ""
@@ -593,8 +596,10 @@ class EnumerationLiteral(Symbol):
 
 
 def is_enumeration(obj: Any) -> bool:
-    """Return True if *obj* is a Modelica enumeration type class (or instance)."""
-    return getattr(obj, "enumeration", False)
+    """Return True if *obj* is a Modelica enumeration type class (or instance) or extends one."""
+    return getattr(obj, "enumeration", False) or any(
+        is_enumeration(extends) for extends in getattr(obj, "extends", [])
+    )
 
 
 class ComponentClause(Node):
@@ -685,6 +690,7 @@ class ShortClassDefinition(Node):
         self.component: ComponentRef = ComponentRef()
         self.class_modification: ClassModification = ClassModification()
         self.replaceable: bool = False
+        self.constraining_clause: ConstrainingClause | None = None
         super().__init__(**kwargs)
 
     def __repr__(self):
@@ -739,6 +745,18 @@ class ClassModificationArgument(Node):
         return new
 
 
+class ConstrainingClause(Node):
+    def __init__(self, **kwargs):
+        self.component: ComponentRef = ComponentRef()
+        self.class_modification: ClassModification | None = None
+        super().__init__(**kwargs)
+
+    def __repr__(self):
+        return "{}(component={}, class_modification={!r})".format(
+            type(self).__name__, self.component, self.class_modification
+        )
+
+
 class ExtendsClause(Node):
     def __init__(self, **kwargs):
         self.component: ComponentRef | None = None
@@ -759,6 +777,9 @@ class ExtendsClause(Node):
 
 class Class(Node):
     BUILTIN = ("Real", "Integer", "String", "Boolean")
+
+    # Rarely set, so a class default keeps instance dicts small
+    constraining_clause: ConstrainingClause | None = None
 
     def __init__(self, **kwargs):
         self.name: str | None = None

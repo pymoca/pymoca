@@ -244,11 +244,12 @@ parameter are gone.
 
 ## Flattening (MLS 5.6.2)
 
-Entry: `flatten_instance(instance)` -> `_flatten_instance()` -> `tree.InstanceClass`
+Entry: `flatten_instance(instance)` -> `_flatten_instance()` -> `_flatten_into()` ->
+`tree.InstanceClass`
 Adapter: `flatten_to_tree(root, class_name)` -> `ast.Tree` (for backend compatibility).
 The legacy `tree.flatten()` routes directly to this (in `__init__.py`).
 
-`_flatten_instance()` implements spec 5.6.2 step by step:
+`_flatten_into()` implements spec 5.6.2 step by step:
 - **1.1** Insert symbols with dot-separated flat names and strip `input`/`output` prefixes
   from nested symbols
 - **1.2** `_evaluate_conditional_declarations()` is a TODO stub
@@ -373,7 +374,7 @@ already failed in a less informative way.
 
 ### Symbol/Equation Ordering and Storage
 
-`_flatten_instance()` emits local symbols first, then recurses into unnamed extends
+`_flatten_into()` emits local symbols first, then recurses into unnamed extends
 instances, so inherited symbols are appended after local ones in the flat output.
 Equations are the opposite: The extends recursion runs before local equation resolution,
 placing inherited equations before local ones so that inherited symbols are registered
@@ -403,11 +404,9 @@ warnings should be given in any case. We do not do any of this currently.
 - Only `replaceable` elements may be redeclared
 - `redeclare` without `replaceable` is an error (stricter than OpenModelica)
 - Plug-compatibility checks (MLS Ch.6) deferred
-- Builtin-typed redeclares (`redeclare Real x = 4.0`) assign the redeclare class
-  directly as the symbol type rather than mutating the resolved builtin's `extends`.
-  Builtin types are re-instantiated from `ast_ref` on every reference, so any mutation
-  to the resolved type's state would be wiped on the next instantiation. Carrying the
-  modifications on the redeclare class itself replays them on every fresh instance.
+- Component redeclares (`redeclare V1 vol`, `redeclare Real x = 4.0`) assign the redeclare
+  class directly as the symbol type, so the replaced class is not instantiated. Class
+  redeclares insert it as the first `extends` of the replaced class.
 
 ### Multiple Top-Level Classes Allowed
 
@@ -576,7 +575,7 @@ actually discarded:
   `first_instance is first`, already part of the tree.)
 - **The returned symbol - a live copy anchored to `first_instance`.** The symbols placed
   into `flat_class.symbols` are a shallow `copy.copy()` of `first_instance`'s symbols
-  (step 1.1 of `_flatten_instance`). Their `.parent` / `.parent_instance` / `.type` were
+  (step 1.1 of `_flatten_into`). Their `.parent` / `.parent_instance` / `.type` were
   never reassigned to `flat_class`, so they still point into `first_instance` (or its
   nested sub-instances, themselves registered during the flatten).
   `_flatten_first_and_find_rest` returns one more `copy.copy()` of that symbol with its

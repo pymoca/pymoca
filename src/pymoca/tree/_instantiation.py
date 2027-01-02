@@ -8,7 +8,7 @@ Entry: instantiate(class_tree, class_name) → _instantiate_class()
 from __future__ import annotations
 
 import copy
-from typing import cast
+from typing import Any, cast
 
 from . import (
     InstantiationError,
@@ -113,6 +113,7 @@ def _instantiate_class(
         not isinstance(orig_class, InstanceClass)
         or orig_class.name not in parent_instance.classes
         or modification_environment.arguments
+        or not update_parent_instance
     ):
         new_class = cast(
             InstanceClass,
@@ -135,18 +136,14 @@ def _instantiate_class(
             if orig_class is not new_class:
                 orig_class.instantiation_state = new_class.instantiation_state
             return new_class
+        if new_class.redeclared_by is not None:
+            # Re-instantiating from ast_ref would drop the replacement in extends
+            return new_class
 
     guard.current_instances.add(new_class)
 
     # 1.3. Redeclare of element itself is done
-    redeclared = _apply_redeclares(
-        new_class,
-        modification_environment,
-        parent_instance,
-        guard=guard,
-        opts=opts,
-    )
-    if redeclared:
+    if _apply_redeclares(new_class, modification_environment, guard=guard, opts=opts):
         return new_class
 
     # 2.1 Partially instantiate local classes, symbols, and extends
@@ -308,10 +305,13 @@ def _instantiate_extends_symbols(
 
 
 def _update_class_modification_scopes(
-    element: ast.Symbol | ast.ExtendsClause,
+    element: ast.Symbol | ast.ExtendsClause | ast.ConstrainingClause,
     current_scope: InstanceClass,
-) -> ast.Symbol | ast.ExtendsClause:
-    """Update the scopes of modification arguments to the given scope if not already done"""
+) -> ast.Symbol | ast.ExtendsClause | ast.ConstrainingClause:
+    """Update the scopes of modification arguments to the given scope if not already done
+
+    The modifiers of a symbol's constraining clause are put before its own (MLS 7.3.2).
+    """
 
     def resolve_scope(old_scope, new_scope):
         scope = new_scope
@@ -321,87 +321,40 @@ def _update_class_modification_scopes(
             scope = scope.parent
         return scope
 
-    def update_nested_args(
-        args: list[ast.ClassModificationArgument],
-        scope: ast.Class | InstanceClass,
+    def scoped_args(
+        mod: ast.ClassModification | None, scope: InstanceClass
     ) -> list[ast.ClassModificationArgument]:
-        """Recursively update scopes of nested ClassModification args.
+        """Return copies of the arguments of mod, nested ones included, with instance scopes."""
+        args = []
+        for arg in mod.arguments if mod else []:
+            if not isinstance(arg.scope, InstanceClass):
+                arg = copy.copy(arg)
+                arg.scope = resolve_scope(arg.scope, scope)
+                if isinstance(arg.scope, InstanceClass):
+                    arg.value = scoped_value(arg.value, arg.scope)
+            args.append(arg)
+        return args
 
-        Inner args inside ``Temperature(min=T_min, max=T_max)`` keep the raw
-        AST class scope set at parse time.  When the outer arg's scope is
-        updated to an InstanceClass, we must update the inner args too so
-        that _resolve_name can skip the parent_instance walk (which may fail
-        for cached type instantiations with broken parent chains).
+    def scoped_value(value: Any, scope: InstanceClass) -> Any:
+        if isinstance(value, ast.ClassModification):
+            return ast.ClassModification(arguments=scoped_args(value, scope))
+        if isinstance(value, ast.ElementModification):
+            value = copy.copy(value)
+            value.modifications = [scoped_value(sub, scope) for sub in value.modifications]
+        elif isinstance(value, ast.ComponentClause):
+            value = copy.copy(value)
+            value.symbol_list = [scoped_value(symbol, scope) for symbol in value.symbol_list]
+        elif isinstance(value, (ast.ShortClassDefinition, ast.Symbol)):
+            value = copy.copy(value)
+            value.class_modification = ast.ClassModification(arguments=declared_args(value, scope))
+        return value
 
-        Returns the original list unchanged if no updates were needed.
-        """
-        if not isinstance(scope, InstanceClass):
-            return args
-        updated = []
-        any_changed = False
-        for arg in args:
-            if isinstance(arg.scope, InstanceClass):
-                updated.append(arg)
-                continue
-            arg_scope = resolve_scope(arg.scope, scope)
-            new_arg = copy.copy(arg)
-            new_arg.scope = arg_scope
-            # Recurse into nested ClassModifications (e.g. T(min=a, max=b) inside outer mod)
-            if isinstance(arg.value, ast.ElementModification):
-                inner_scope = arg_scope if isinstance(arg_scope, InstanceClass) else scope
-                new_mods = []
-                sub_changed = False
-                for sub in arg.value.modifications:
-                    if isinstance(sub, ast.ClassModification) and sub.arguments:
-                        new_sub_args = update_nested_args(sub.arguments, inner_scope)
-                        if new_sub_args is not sub.arguments:
-                            new_sub = copy.copy(sub)
-                            new_sub.arguments = new_sub_args
-                            new_mods.append(new_sub)
-                            sub_changed = True
-                            continue
-                    new_mods.append(sub)
-                if sub_changed:
-                    new_value = copy.copy(arg.value)
-                    new_value.modifications = new_mods
-                    new_arg.value = new_value
-            updated.append(new_arg)
-            any_changed = True
-        return updated if any_changed else args
+    def declared_args(declaration, scope: InstanceClass) -> list[ast.ClassModificationArgument]:
+        clause = getattr(declaration, "constraining_clause", None)
+        clause_args = scoped_args(clause.class_modification, scope) if clause else []
+        return clause_args + scoped_args(declaration.class_modification, scope)
 
-    scoped_mod_args = []
-    for arg in element.class_modification.arguments if element.class_modification else []:
-        if isinstance(arg.scope, InstanceClass):
-            # Already done
-            scoped_mod_args.append(arg)
-            continue
-        scope = resolve_scope(arg.scope, current_scope)
-        # Make a copy so we don't change original AST or same arg used elsewhere
-        new_arg = copy.copy(arg)
-        new_arg.scope = scope
-        # Also update scopes of any nested ClassModification args so that
-        # _resolve_name (called during flattening) can locate the scope InstanceClass
-        # without relying on the parent_instance chain (which may be stale for
-        # type-cache shallow clones).
-        if isinstance(arg.value, ast.ElementModification) and isinstance(scope, InstanceClass):
-            inner_scope = scope
-            new_mods = []
-            changed = False
-            for sub in arg.value.modifications:
-                if isinstance(sub, ast.ClassModification) and sub.arguments:
-                    new_sub_args = update_nested_args(sub.arguments, inner_scope)
-                    if new_sub_args is not sub.arguments:
-                        new_sub = copy.copy(sub)
-                        new_sub.arguments = new_sub_args
-                        new_mods.append(new_sub)
-                        changed = True
-                        continue
-                new_mods.append(sub)
-            if changed:
-                new_value = copy.copy(arg.value)
-                new_value.modifications = new_mods
-                new_arg.value = new_value
-        scoped_mod_args.append(new_arg)
+    scoped_mod_args = declared_args(element, current_scope)
     if scoped_mod_args or isinstance(element, ast.ExtendsClause):
         element = copy.copy(element)
         element.class_modification = ast.ClassModification(arguments=scoped_mod_args)
@@ -477,10 +430,11 @@ def _instantiate_extends_partially(
             opts=opts,
             class_extends=extends.is_class_extends,
         )
-        ext_class_mod = extends.class_modification
         class_modification.arguments = (
-            ext_class_mod.arguments if ext_class_mod else []
-        ) + parent_instance.modification_environment.arguments
+            _constraining_modifiers(parent_instance)
+            + _modifiers(extends)
+            + parent_instance.modification_environment.arguments
+        )
     else:
         extends_class = extends
         class_modification.arguments = copy.copy(parent_instance.modification_environment.arguments)
@@ -697,19 +651,9 @@ def _find_extends_class(
         extends_parent_name = getattr(extends_parent_ref, "full_name", None)
         scope_name = getattr(scope_ref, "full_name", None)
         if isinstance(extends_class, InstanceClass) and extends_parent_name != scope_name:
-            for arg in extends_class.modification_environment.arguments:
-                if not arg.redeclare:
-                    continue
-                rdecl = arg.value
-                matches = (
-                    isinstance(rdecl, ast.ShortClassDefinition)
-                    and rdecl.name == extends_class.name
-                    or isinstance(rdecl, ast.ComponentClause)
-                    and rdecl.symbol_list[0].name == extends_class.name
-                )
-                if matches and not rdecl.replaceable:  # type: ignore[union-attr]
-                    has_clearing_redeclare = True
-                    break
+            has_clearing_redeclare = any(
+                not arg.value.replaceable for arg in _own_redeclares(extends_class)
+            )
         if not has_clearing_redeclare:
             comp = extends_class.name
             assert extends_class.parent is not None
@@ -851,15 +795,9 @@ def _instantiate_symbol(
         return
 
     modification_environment = symbol.modification_environment
-    _apply_redeclares(
-        symbol,
-        modification_environment,
-        parent_instance,
-        guard=guard,
-        opts=opts,
-    )
+    _apply_redeclares(symbol, modification_environment, guard=guard, opts=opts)
 
-    if not isinstance(symbol.type, InstanceClass):
+    if isinstance(symbol.type, ast.ComponentRef):
         symbol_type = _find_name(
             parent_instance,
             symbol.type,
@@ -1152,32 +1090,109 @@ def _apply_modifications(
     instance.modification_environment = mod
 
 
+def _own_redeclares(element: InstanceClass | InstanceSymbol) -> list:
+    """Return the redeclare arguments in the modification environment that target element."""
+    return [
+        arg
+        for arg in element.modification_environment.arguments
+        if arg.redeclare and _modified_name(arg) == element.name
+    ]
+
+
+def _modified_name(arg: ast.ClassModificationArgument) -> str:
+    """Return the name of the element that a modification argument modifies or redeclares."""
+    if isinstance(arg.value, ast.ElementModification):
+        return arg.value.component.name
+    if isinstance(arg.value, ast.ComponentClause):
+        return arg.value.symbol_list[0].name
+    return arg.value.name
+
+
+def _modifiers(node) -> list[ast.ClassModificationArgument]:
+    """Return the arguments of node's class modification, if any."""
+    return node.class_modification.arguments if node.class_modification else []
+
+
+def _constraining_modifiers(
+    element: InstanceClass | InstanceSymbol,
+) -> list[ast.ClassModificationArgument]:
+    """Return the scoped modifiers of the constraining clause of element's declaration."""
+    scope = element if isinstance(element, InstanceClass) else element.parent_instance
+    return _clause_modifiers(element.ast_ref, cast(InstanceClass, scope))
+
+
+def _clause_modifiers(declaration, scope: InstanceClass) -> list[ast.ClassModificationArgument]:
+    """Return the modifiers of declaration's constraining clause, if any, bound to scope."""
+    clause = declaration.constraining_clause
+    return _modifiers(_update_class_modification_scopes(clause, scope)) if clause else []
+
+
+def _overridden_clause_modifiers(
+    redeclares: list[ast.ClassModificationArgument],
+) -> list[ast.ClassModificationArgument]:
+    """Return the clause modifiers of all redeclares but the last, which they apply to."""
+    return [
+        modifier
+        for arg in redeclares[:-1]
+        for modifier in _clause_modifiers(
+            _redeclared_element(arg.value), cast(InstanceClass, arg.scope)
+        )
+    ]
+
+
+def _redeclared_element(redeclare) -> ast.ShortClassDefinition | ast.Symbol:
+    """Return the class or the component that a redeclaration declares."""
+    return redeclare.symbol_list[0] if isinstance(redeclare, ast.ComponentClause) else redeclare
+
+
+def _replacement_modifiers(
+    element: InstanceClass | InstanceSymbol,
+) -> list[ast.ClassModificationArgument]:
+    """Return the scoped modifiers of element's declaration that apply to a replacement.
+
+    A constraining clause hides the declaration's own modifiers (MLS 7.3.2).
+    """
+    declaration = element.ast_ref
+    assert declaration is not None
+    if declaration.constraining_clause:
+        return _constraining_modifiers(element)
+    if isinstance(element, InstanceSymbol):
+        return list(_modifiers(declaration))
+    if not declaration.is_short_class_definition:  # type: ignore[union-attr]
+        return []
+    return [
+        arg
+        for extends in declaration.extends  # type: ignore[union-attr]
+        for arg in _modifiers(_update_class_modification_scopes(extends, element))
+    ]
+
+
+def _find_redeclare_class(
+    scope: ast.Class, name: str | ast.ComponentRef, guard: RecursionGuard
+) -> ast.Class | ast.Symbol:
+    """Look up the class named by a redeclare in scope."""
+    # instantiate_in_place=False avoids partial instantiation of the whole package hierarchy
+    found = _find_name(scope, name, guard, LookupOptions(instantiate_in_place=False))
+    if found is None:
+        raise ModelicaSemanticError(f"Redeclare class {name} not found in scope {scope.full_name}")
+    return found
+
+
 def _apply_redeclares(
     element: InstanceClass | InstanceSymbol,
     modification_environment: ast.ClassModification,
-    parent_instance: InstanceClass | InstanceTree,
     *,
     guard: RecursionGuard,
     opts: LookupOptions,
 ) -> bool:
     """Apply redeclare if any and remove from environment
 
-    Modifies the element with the redeclare added as an unnamed extends node.
+    The replacement becomes the type of a symbol, or the first unnamed extends node of a class.
 
     :return: True if redeclared."""
 
     # TODO: Reduce the number of if statements and isinstance checks (separate class and symbol)?
-    redeclares = []
-    for arg in element.modification_environment.arguments:
-        if not arg.redeclare:
-            continue
-        if (
-            isinstance(arg.value, ast.ShortClassDefinition)
-            and arg.value.name == element.name
-            or isinstance(arg.value, ast.ComponentClause)
-            and arg.value.symbol_list[0].name == element.name
-        ):
-            redeclares.append(arg)
+    redeclares = _own_redeclares(element)
     if not redeclares:
         return False
 
@@ -1209,19 +1224,31 @@ def _apply_redeclares(
     else:  # ast.ComponentClause
         redeclare_name = redeclare.type
 
-    redeclare_class = _find_name(
-        scope_class,
-        redeclare_name,
-        guard,
-        # Type class lookup: instantiate_in_place=False avoids triggering cascading
-        # partial instantiation of the entire package hierarchy.  The ast_ref fallback
-        # in _find_name covers uninstantiated InstanceClass scopes.
-        LookupOptions(instantiate_in_place=False),
-    )
-
-    if redeclare_class is None:
-        raise ModelicaSemanticError(
-            f"Redeclare class {redeclare_name} not found in scope {scope_class.full_name}"
+    redeclare_class = _find_redeclare_class(scope_class, redeclare_name, guard)
+    element.redeclared_by = apply_redeclare
+    # A class redeclared by an outer modification (`Medium = Medium`) stands for its replacement
+    outer_args: list[ast.ClassModificationArgument] = []
+    seen = {id(element)}
+    while (
+        isinstance(redeclare_class, InstanceClass)
+        and redeclare_class.instantiation_state < InstantiationState.PARTIAL
+        and id(redeclare_class) not in seen
+    ):
+        seen.add(id(redeclare_class))
+        pending = _own_redeclares(redeclare_class)
+        outer = pending[-1] if pending else redeclare_class.redeclared_by
+        if outer is None or not isinstance(outer.value, ast.ShortClassDefinition):
+            break
+        env_args = redeclare_class.modification_environment.arguments
+        outer_args = (
+            _replacement_modifiers(redeclare_class)
+            + _overridden_clause_modifiers(pending)
+            + [arg for arg in env_args if arg not in pending]
+            + _modifiers(outer.value)
+            + outer_args
+        )
+        redeclare_class = _find_redeclare_class(
+            outer.scope, outer.value.component, guard  # type: ignore[arg-type]
         )
     if isinstance(redeclare_class, ast.Symbol):
         if_symbol_msg = " type" if isinstance(element, ast.Symbol) else ""
@@ -1234,100 +1261,32 @@ def _apply_redeclares(
         merged_prefixes = _check_and_preserve_prefixes(element, redeclare)
     _check_type_compatibility(element, redeclare_class)
 
-    if isinstance(redeclare, ast.ShortClassDefinition):
-        apply_args = redeclare.class_modification.arguments if redeclare.class_modification else []
-    else:  # ast.ComponentClause
-        sym_class_mod = redeclare.symbol_list[0].class_modification
-        apply_args = sym_class_mod.arguments if sym_class_mod else []
-
-    # Preserve modifications from the original class's extends clauses
-    # MLS §7.3.2: when the original declaration is a short-class-definition with no
-    # constrainedby clause, "the modifiers for subsequent redeclarations … are the
-    # modifiers on the short-class-definition".  For `replaceable model Load=Resistor(R=R)`
-    # redeclared as `model Load=Resistor`, the (R=R) from the original short-class-
-    # definition must survive.  We recover those modifiers from element.ast_ref.extends
-    # (the extends clause that a short-class-definition expands to) and prepend them so
-    # they have the lowest priority: instance mods and explicit redeclare args (apply_args)
-    # both follow and therefore override them (last wins in modification merging).
-    # TODO: Implement the constrainedby case
-    orig_ext_mods = []
-    if isinstance(element, InstanceClass) and getattr(
-        element.ast_ref, "is_short_class_definition", False
-    ):
-        assert isinstance(element.ast_ref, ast.Class)
-        for orig_ext in element.ast_ref.extends:
-            if isinstance(orig_ext, ast.ExtendsClause):
-                updated = _update_class_modification_scopes(orig_ext, element)
-                updated_class_mod = updated.class_modification  # type: ignore[union-attr]
-                if updated_class_mod:
-                    orig_ext_mods.extend(updated_class_mod.arguments)
-
+    env_args = modification_environment.arguments
+    if isinstance(element, InstanceSymbol):
+        declared = _modifiers(element.ast_ref)
+        env_args = [arg for arg in env_args if arg not in declared]
+    # Later modifiers override earlier ones
     modification_environment.arguments = (
-        orig_ext_mods + modification_environment.arguments + apply_args
+        outer_args
+        + _replacement_modifiers(element)
+        + _overridden_clause_modifiers(redeclares)
+        + env_args
+        + _modifiers(_redeclared_element(redeclare))
     )
 
-    # Instantiate as an extends and add to extends list
-    is_class = isinstance(element, InstanceClass)
-    parent_instance = element if is_class else element.parent_instance  # type: ignore[assignment]
-    assert parent_instance is not None
-    extends_list = [redeclare_class]
-    extends_list_instantiated = _instantiate_extends_list(
-        extends_list,  # type: ignore[arg-type]
-        modification_environment,
-        cast(InstanceClass, parent_instance),
-        guard=guard,
-        opts=opts,
-    )
-    redeclare_class = extends_list_instantiated[0]
-    redeclare_class.replaceable = redeclare.replaceable
-    if isinstance(element, InstanceClass):
-        redeclared = element
-    # Next cases are InstanceSymbol
-    elif isinstance(element.type, InstanceClass):
-        redeclared = element.type
-    elif element.type.name in InstanceTree.BUILTIN_TYPES:
-        # Builtin types are always re-instantiated from their ast_ref, so mutating
-        # the resolved type's extends would be lost. Use the already-instantiated
-        # redeclare_class (which carries the modifications in its symbols) directly.
-        element.type = redeclare_class
-        element.replaceable = redeclare.replaceable
-        redeclare_class.replaceable = redeclare.replaceable
+    element.replaceable = redeclare.replaceable
+    if isinstance(element, InstanceSymbol):
+        element.type = redeclare_class  # type: ignore[assignment]
         if merged_prefixes is not None:
             element.prefixes = merged_prefixes
         return True
-    else:
-        # element.type is an ast.ComponentRef — fully instantiate the resolved class
-        # before mutating its extends, else re-instantiation would overwrite the mutation.
-        elem_parent_instance = element.parent_instance  # type: ignore[union-attr]
-        assert isinstance(elem_parent_instance, InstanceClass)
-        resolved = _find_name(
-            elem_parent_instance,
-            element.type,  # type: ignore[arg-type]
-            guard,
-            LookupOptions(instantiate_in_place=False),
-        )
-        if resolved is None:
-            raise ModelicaSemanticError(
-                f"Redeclared type {element.type} not found in {scope_class.full_name}"
-            )
-        if isinstance(resolved, ast.Symbol):
-            raise ModelicaSemanticError(
-                f"Redeclared type {element.type} resolved to a symbol, not a class"
-            )
-        redeclared = _instantiate_class(
-            resolved,
-            modification_environment,
-            elem_parent_instance,
-            guard=guard,
-            opts=opts,
-        )
-        element.type = redeclared  # type: ignore[assignment]
 
-    element.replaceable = redeclare.replaceable
-    redeclared.replaceable = redeclare.replaceable
-    if merged_prefixes is not None:
-        element.prefixes = merged_prefixes  # type: ignore[union-attr]
-    redeclared.extends.insert(0, redeclare_class)
+    # Instantiate as an extends and add to extends list
+    replacement_instance = _instantiate_extends_list(
+        [redeclare_class], modification_environment, element, guard=guard, opts=opts
+    )[0]
+    replacement_instance.replaceable = redeclare.replaceable
+    element.extends.insert(0, replacement_instance)
 
     return True
 

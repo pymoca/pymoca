@@ -14,7 +14,7 @@ import math
 import operator
 import sys
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast, overload
 
 import numpy as np
@@ -56,6 +56,8 @@ class FlatteningContext:
     flat_class: InstanceClass
     guard: RecursionGuard
     opts: LookupOptions
+    # Fully instantiated unnamed extends scopes, by their partial instance
+    full_extends: dict[InstanceClass, InstanceClass] = field(default_factory=dict)
     name_flat_class: InstanceClass | None = None
     prefix: str | None = None
     iteration_variables: frozenset[str] = frozenset()
@@ -122,7 +124,6 @@ def _flatten_instance(
     *,
     guard: RecursionGuard | None = None,
     opts: LookupOptions | None = None,
-    prefix: str = "",
 ) -> None:
     """Flatten an instance class
 
@@ -131,13 +132,22 @@ def _flatten_instance(
         are accumulated directly into ``flat_class.functions``
     :param guard: Cycle detection state shared across a single operation
     :param opts: Name lookup options (instantiate_in_place, search flags, etc.)
-    :param prefix: The prefix for the current instance
     :return: None
 
     The passed instance may be updated by fully instantiating elements as needed.
     We allow the top-level flattened instance to retain connectors so that we can
     flatten a set of components and connect them together later.
     """
+    ctx = FlatteningContext(
+        flat_class=flat_class,
+        guard=guard if guard is not None else RecursionGuard(),
+        opts=opts if opts is not None else LookupOptions(),
+    )
+    _flatten_into(instance, "", ctx)
+
+
+def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) -> None:
+    """Flatten an instance into ``ctx.flat_class`` with its symbols named under ``prefix``."""
     # Outline of spec 3.5 section 5.6.2 *Generation of the flat equation system*.
     # "Simple Type" below means Integer, Real, Boolean, String, enumeration, Clock,
     # or External Object.
@@ -179,11 +189,7 @@ def _flatten_instance(
     #
     # 3 Process transitions in the flattened tree (TODO)
 
-    if guard is None:
-        guard = RecursionGuard()
-    if opts is None:
-        opts = LookupOptions()
-    ctx = FlatteningContext(flat_class=flat_class, guard=guard, opts=opts)
+    flat_class = ctx.flat_class
 
     # 1.1–1.6 Process local symbols per MLS 5.6.2
     for name, symbol in list(cast(dict[str, InstanceSymbol], instance.symbols).items()):
@@ -245,13 +251,7 @@ def _flatten_instance(
             # 1.6 Recursively "handle" non-simple types
             symbols_before_recursive = set(flat_class.symbols.keys())
             assert isinstance(flat_symbol.type, InstanceClass)
-            _flatten_instance(
-                flat_symbol.type,
-                flat_class,
-                guard=guard,
-                opts=opts,
-                prefix=flat_name,
-            )
+            _flatten_into(flat_symbol.type, flat_name, ctx)
 
             # Propagate outer symbol dimensions to inner symbols (MLS 5.6.2 step 1.3)
             # Always propagate (including scalar [[None]]) to preserve nesting depth
@@ -292,13 +292,7 @@ def _flatten_instance(
     for extends in instance.extends:  # type: ignore[attr-defined]
         if not isinstance(extends, InstanceClass):
             continue
-        _flatten_instance(
-            extends,
-            flat_class,
-            guard=guard,
-            opts=opts,
-            prefix=prefix,
-        )
+        _flatten_into(extends, prefix, ctx)
 
     # 1.7 Resolve references in equations and algorithms
     _collect_and_resolve_equations(instance, prefix, ctx)
@@ -402,7 +396,7 @@ def _resolve_modification_attribute(
     # simple-type variables into equations. Here we only set the resolved value on the
     # symbol (`setattr` below). `_generate_value_equations` emits equations in a second
     # pass after all recursion completes because a value expression may reference a
-    # not-yet-processed symbol and each `_flatten_instance` recursion can mutate
+    # not-yet-processed symbol and each `_flatten_into` recursion can mutate
     # `flat_class.symbols`.
     mod = cast(ast.ElementModification, arg.value)
     value = mod.modifications[0]
@@ -443,28 +437,18 @@ def _resolve_modification_attribute(
                 value = const_val.value
     elif isinstance(value, (ast.Array, ast.Expression, ast.ForArray)):
         # Discover function calls so the function flattening pass emits them.
-        func_resolver = _FunctionCallResolver(mod_scope, ctx.flat_class.functions)
-        walker = TreeWalker()
-        walker.walk(func_resolver, value)
+        value = copy.deepcopy(value)
+        TreeWalker().walk(_FunctionCallResolver(mod_scope, ctx.flat_class.functions), value)
     expr_scope = arg.scope if isinstance(arg.scope, InstanceClass) else symbol.parent_instance
     expr_flat_class = symbol.parent_instance
     if (
-        isinstance(value, ast.Array)
+        isinstance(value, (ast.Array, ast.ForArray))
         and isinstance(expr_scope, InstanceClass)
         and isinstance(expr_flat_class, InstanceClass)
     ):
         # Elements resolve in the scope where the modification appears (MLS 7.2.4).
         expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = copy.deepcopy(value)
-        _rewrite_operand_list(value.values, expr_scope, expr_ctx)
-    elif (
-        isinstance(value, ast.ForArray)
-        and isinstance(expr_scope, InstanceClass)
-        and isinstance(expr_flat_class, InstanceClass)
-    ):
-        # Resolve names in the scope of the modification
-        expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
-        value = _rewrite_operand(copy.deepcopy(value), expr_scope, expr_ctx)
+        value = _rewrite_operand(value, expr_scope, expr_ctx)
     if isinstance(value, ast.Expression):
         if isinstance(expr_scope, InstanceClass) and isinstance(expr_flat_class, InstanceClass):
             expr_ctx = replace(ctx, flat_class=expr_flat_class, name_flat_class=ctx.flat_class)
@@ -1398,7 +1382,7 @@ def _resolve_name(
     pass.
     """
 
-    # Implements points A-C of the MLS 5.6.2 outline in _flatten_instance: resolve the
+    # Implements points A-C of the MLS 5.6.2 outline in _flatten_into: resolve the
     # reference to the real instance, rename it to the global unique dot-separated
     # identifier, instantiating classes and symbols as needed along the way.
 
@@ -1423,18 +1407,23 @@ def _resolve_name(
             )
 
     # Step C: Fully instantiate the scope class if needed.
-    # Unnamed extends (name='') must NOT be cached to avoid collision when a class
-    # has multiple unnamed extends — two different extends would share the same key.
+    # Unnamed extends (name='') must NOT be cached in their parent to avoid collision when
+    # a class has multiple unnamed extends, so they are memoized per flatten instead.
     # Named scopes are cached (update_parent_instance=True) for performance.
     if scope.instantiation_state < InstantiationState.FULL:
-        scope = _instantiate_class(
-            scope,
-            ast.ClassModification(),
-            scope.parent_instance,  # type: ignore[arg-type]
-            guard=ctx.guard,
-            opts=ctx.opts,
-            update_parent_instance=bool(scope.name),
-        )
+        full = ctx.full_extends.get(scope)
+        if full is None:
+            full = _instantiate_class(
+                scope,
+                ast.ClassModification(),
+                scope.parent_instance,  # type: ignore[arg-type]
+                guard=ctx.guard,
+                opts=ctx.opts,
+                update_parent_instance=bool(scope.name),
+            )
+            if not scope.name:
+                ctx.full_extends[scope] = full
+        scope = full
 
     found = _find_name(
         scope,
@@ -1462,7 +1451,7 @@ def _resolve_name(
         element = found
 
     # Deduplication against name_flat_class.symbols is intentionally skipped: entries
-    # there may have been registered by _flatten_instance's direct path without updating
+    # there may have been registered by _flatten_into's direct path without updating
     # parent_instance, so returning them would give the wrong parent for
     # modification-value clones.  Multiple modifications referencing the same symbol
     # will receive distinct clones — safe as long as consumers key off the name string
@@ -1552,6 +1541,17 @@ def _instantiate_element(
         parent_instance = parent
 
     class_to_instantiate = element.parent if is_symbol else element
+    if isinstance(element, InstanceSymbol):
+        # Instantiating an unnamed extends alone drops the modifications of its extends clause
+        owner = element.parent_instance
+        while isinstance(owner, InstanceClass) and not owner.name:
+            owner = owner.parent_instance
+        if (
+            owner is not element.parent_instance
+            and isinstance(owner, InstanceClass)
+            and isinstance(owner.parent_instance, InstanceClass)
+        ):
+            class_to_instantiate, parent_instance = owner, owner.parent_instance
     assert class_to_instantiate is not None
     assert parent_instance is not None
     instance = _instantiate_class(
@@ -1565,7 +1565,10 @@ def _instantiate_element(
     )
 
     if is_symbol:
-        return cast(InstanceSymbol, instance.symbols[element.name])
+        assert element.name is not None
+        found = _find_name(instance, element.name, guard, replace(opts, search_parent=False))
+        assert isinstance(found, InstanceSymbol)
+        return found
     else:
         return instance
 
@@ -1588,7 +1591,7 @@ _VALUE_ATTRS = (
 
 
 def _find_builtin_value_modification(type_class) -> ast.Primary | None:
-    """Find a "value" modification on the builtin leaf of type_class, if any.
+    """Fold the outermost "value" modification on the builtin leaf of type_class to a literal.
 
     For a symbol typed directly as a builtin, the leaf is type_class's own
     same-named synthetic member. For a type that is itself an alias one or more
@@ -1602,15 +1605,14 @@ def _find_builtin_value_modification(type_class) -> ast.Primary | None:
     if ast_name in InstanceTree.BUILTIN_TYPES:
         builtin_sym = type_class.symbols.get(ast_name)
         if isinstance(builtin_sym, InstanceSymbol):
-            for arg in builtin_sym.modification_environment.arguments:
+            for arg in reversed(builtin_sym.modification_environment.arguments):
                 if (
                     isinstance(arg.value, ast.ElementModification)
                     and arg.value.component.name == "value"
                     and arg.value.modifications
                 ):
                     mod_val = arg.value.modifications[0]
-                    if isinstance(mod_val, ast.Primary):
-                        return mod_val
+                    return _fold_flat_value(mod_val, cast(InstanceClass, ast.Class()), set())
     for ext in type_class.extends:
         found = _find_builtin_value_modification(ext)
         if found is not None:
