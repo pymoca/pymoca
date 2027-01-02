@@ -36,6 +36,8 @@ class InstanceElement:
 
     # Rarely set, so class defaults keep instance dicts small
     redeclared_by: ast.ClassModificationArgument | None = None
+    # Lacks outer modifiers or a record binding, so its values can be unmodified defaults
+    incomplete = False
 
     def __init__(
         self,
@@ -115,6 +117,15 @@ def element_instance_name_tuple(element: InstanceElement) -> tuple[str, ...]:
 def element_instance_full_name(element: InstanceElement) -> str:
     """Return fully-qualified instance name of an element"""
     return ".".join(element_instance_name_tuple(element))
+
+
+def element_path_within(
+    element: InstanceElement, ancestor: InstanceElement
+) -> tuple[str, ...] | None:
+    """Return the instance path of element relative to ancestor, or None if outside it"""
+    path = element_instance_name_tuple(element)
+    root = element_instance_name_tuple(ancestor)
+    return path[len(root) :] if path[: len(root)] == root else None
 
 
 class InstanceClass(InstanceElement, ast.Class):

@@ -5329,6 +5329,26 @@ def test_subscripted_expression_for_loop_rejected():
         gen_casadi.generate(parser.parse(txt), "M")
 
 
+@pytest.mark.parametrize("unrelated", ["", "parameter Integer nSeg = 7;"])
+def test_component_array_size_under_constraining_clause(unrelated):
+    """A size kept symbolic by a constraining clause is that of its own component."""
+    ast_tree = parser.parse(
+        f"""
+    package P
+        model Cell Real x; equation x = 1; end Cell;
+        partial model PB parameter Integer nSeg = 3; end PB;
+        model B extends PB; Cell c[nSeg]; end B;
+        model S
+            parameter Integer nSeg = 3;
+            replaceable B b[2] constrainedby PB(each final nSeg = nSeg);
+        end S;
+        model M {unrelated} S s; end M;
+    end P;"""
+    )
+    model = generate_model(ast_tree, "P.M", {})
+    assert [(v.symbol.name(), v.symbol.shape) for v in model.alg_states] == [("s.b.c.x", (2, 3))]
+
+
 _QUOTED_HIERARCHY = """
 package 'P.Q'
   constant Real 'k.v' = 3;
