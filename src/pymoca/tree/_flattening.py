@@ -67,7 +67,9 @@ class FlatteningContext:
     iteration_variables: frozenset[str] = frozenset()
     # Not-yet-flattened model symbols with resolved bindings, by flat name
     placeholders: dict[str, InstanceSymbol] = field(default_factory=dict)
-    # Resolving a not-yet-flattened constant, whose binding is kept only if it folds
+    # Flat names registered by name lookup before their symbol was flattened
+    early_names: set[str] = field(default_factory=set)
+    # Refer to a constant of an enclosing instance by name, since lookup finds only its default
     early_constant: bool = False
 
 
@@ -211,6 +213,7 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
             flat_name = prefix + "." + name
         else:
             flat_name = name
+        _drop_early_symbols(flat_class, flat_name, ctx.early_names)
         flat_symbol: InstanceSymbol = copy.copy(symbol)
         # dimensions inner lists are shared with the parsed AST via
         # _copy_symbol_contents; _resolve_dimensions mutates dim_list[i] in-place,
@@ -288,8 +291,8 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
                     # A collapsed builtin leaf has no array-ness of its own
                     leaf = cast(InstanceSymbol, flat_class.symbols[sym_name])
                     leaf.dimensions = outer_dims
+                    leaf.dimension_scope = flat_symbol.dimension_scope
                     leaf.incomplete |= flat_symbol.incomplete
-                    leaf.redeclared_by = flat_symbol.redeclared_by
                 elif sym_name.startswith(flat_name_prefix):
                     sym = flat_class.symbols[sym_name]
                     sym.dimensions = outer_dims + sym.dimensions
@@ -323,6 +326,14 @@ def _flatten_into(instance: InstanceClass, prefix: str, ctx: FlatteningContext) 
     # Steps 1.9, 2, and 3 are done outside the recursion in the caller
 
 
+def _drop_early_symbols(flat_class: InstanceClass, flat_name: str, early_names: set[str]) -> None:
+    """Drop early-registered symbols named flat_name or one of its members."""
+    member_prefix = flat_name + "."
+    for name in [n for n in early_names if n == flat_name or n.startswith(member_prefix)]:
+        flat_class.symbols.pop(name, None)
+        early_names.discard(name)
+
+
 def _apply_outer_variability(sym: InstanceSymbol, outer: str) -> None:
     """Apply an enclosing component's variability prefix if more restrictive (MLS 4.4.4.1)."""
     inner = next((p for p in _VARIABILITY_ORDER if p in sym.prefixes), None)
@@ -349,21 +360,22 @@ def _resolve_dimensions(
     ComponentRef and Expression elements are resolved to Primary(value=int(...)).
     """
     symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
+    if symbol.dimension_scope is not None:
+        ctx = replace(ctx, flat_class=instance, name_flat_class=ctx.flat_class, early_constant=True)
+        instance = cast(InstanceClass, symbol.dimension_scope)
     for dim_list in symbol.dimensions:
         for i, elem in enumerate(dim_list):
-            if isinstance(elem, ast.Primary) or isinstance(elem, ast.Slice):
-                continue
-            elif isinstance(elem, ast.ComponentRef):
-                # Dimension refs are always declared in the same class (instance);
-                # no base-vs-derived asymmetry, so name_flat_class is not needed.
+            result = None
+            if isinstance(elem, ast.ComponentRef):
                 resolved = _resolve_name(elem, instance, ctx)
-                if _names_set_parameter(elem, resolved, ctx):
+                if _names_set_parameter(elem, resolved, symbols, ctx):
                     # A local name could bind to an unrelated flat symbol
                     dim_list[i] = ast.ComponentRef(name=resolved.name)
-                if isinstance(resolved, InstanceSymbol) and not resolved.incomplete:
-                    folded = _fold_flat_value(resolved.value, symbols, {resolved.name}, prefix)
-                    if isinstance(folded, ast.Primary) and isinstance(folded.value, (int, float)):
-                        dim_list[i] = ast.Primary(value=int(folded.value))
+                if isinstance(resolved, InstanceSymbol) and resolved.name not in symbols:
+                    # A package constant is not a flat symbol, so take its declared value
+                    resolved = _get_constant_value(resolved)
+                folded = _fold_flat_value(resolved, symbols, set(), prefix)
+                result = folded.value if folded is not None else None
             elif isinstance(elem, ast.Expression):
                 try:
                     result = _resolve_expression(elem, instance, ctx)
@@ -380,13 +392,14 @@ def _resolve_dimensions(
                     flat_elem = _flatten_expression_crefs(elem, instance, ctx)
                     folded = _fold_flat_value(flat_elem, symbols, set(), prefix)
                     result = folded.value if folded is not None else None
-                if isinstance(result, (int, float)):
-                    dim_list[i] = ast.Primary(value=int(result))
+            if isinstance(result, (int, float)):
+                dim_list[i] = ast.Primary(value=int(result))
 
 
 def _names_set_parameter(
     ref: ast.ComponentRef,
     resolved: InstanceClass | InstanceSymbol,
+    symbols: Mapping[str, ast.Symbol],
     ctx: FlatteningContext,
 ) -> bool:
     """Return whether ref names a whole parameter that has, or can still get, a value."""
@@ -394,10 +407,10 @@ def _names_set_parameter(
         return False
     if _has_subscript(ref):
         return False
-    # Name lookup reparents a symbol that it registers before the symbol is flattened
-    if resolved.parent_instance is ctx.flat_class:
+    flat = symbols.get(resolved.name)
+    if flat is None or resolved.name in ctx.early_names or resolved.name in ctx.placeholders:
         return True
-    value = resolved.value
+    value = flat.value
     return value is not None and not (isinstance(value, ast.Primary) and value.value is None)
 
 
@@ -1303,9 +1316,6 @@ def _fold_flat_size(
         return None
     if not {"parameter", "constant"} & set(sym.prefixes):
         return None
-    # The dimensions of a redeclaration are not applied, so these can be the replaced ones
-    if getattr(sym, "redeclared_by", None) is not None:
-        return None
     levels = [_array_dims(dims) for dims in (sym.dimensions or [[]])]
     segments = array.name.split(".")
     shared = takewhile(lambda pair: pair[0] == pair[1], zip(segments, prefix.split(".")))
@@ -1319,9 +1329,6 @@ def _fold_flat_size(
     visible = visible_outer + levels[-1]
     if not 1 <= i <= len(visible):
         return None
-    # The same holds for the dimensions of a redeclared component
-    if i <= len(visible_outer) and _in_redeclared_component(sym):
-        return None
     dim = visible[i - 1]
     if isinstance(dim, ast.Primary) and isinstance(dim.value, int):
         return dim
@@ -1330,22 +1337,14 @@ def _fold_flat_size(
     i -= len(visible_outer)
     if array.name in seen:
         return None
-    # A colon dimension takes its size from the binding (MLS 10.1)
+    # The binding can still be that of the declaration whose dimensions were replaced
+    if getattr(sym, "dimension_scope", None) is not None and not isinstance(dim, ast.Slice):
+        return None
     shape = _literal_shape(sym.value, symbols, seen | {array.name}, prefix)
     # The parser stores a one-row matrix [a, b] as flat as the vector {a, b}
     if shape is None or len(shape) != len(levels[-1]):
         return None
     return ast.Primary(value=shape[i - 1])
-
-
-def _in_redeclared_component(symbol: ast.Symbol) -> bool:
-    """Return whether a component that contains symbol is redeclared."""
-    node = getattr(symbol, "parent_instance", None)
-    while node is not None:
-        if isinstance(node, InstanceSymbol) and node.redeclared_by is not None:
-            return True
-        node = getattr(node, "parent_instance", None)
-    return False
 
 
 def _literal_shape(
@@ -1618,7 +1617,6 @@ def _resolve_name(
                 ctx.placeholders[flat_name] = symbol
                 binding_ctx = replace(ctx, flat_class=name_flat_class, name_flat_class=None)
                 _resolve_unflattened_binding(symbol, name, declaring_scope, binding_ctx)
-                ctx.placeholders[flat_name] = copy.copy(symbol)
         elif ctx.early_constant and is_symbol and _starts_in_instance(name, scope, ctx):
             # The class tree has only the default, so refer to the instance's symbol
             symbol.value = ast.ComponentRef(name=flat_name)
@@ -1645,9 +1643,8 @@ def _resolve_name(
     if is_symbol:
         symbol = cast(InstanceSymbol, element)
         flat_class.symbols[flat_name] = symbol  # type: ignore[assignment]
-        if (placeholder := ctx.placeholders.get(flat_name)) is not None:
-            symbol.value = placeholder.value
-        elif in_model and {"parameter", "constant"} & set(symbol.prefixes):
+        ctx.early_names.add(flat_name)
+        if in_model and {"parameter", "constant"} & set(symbol.prefixes):
             # Not flattened yet (declared later or inherited): resolve the binding as the
             # flattening pass will. Registering first stops a cyclic binding.
             _resolve_unflattened_binding(symbol, name, declaring_scope, ctx)
@@ -1717,7 +1714,7 @@ def _resolve_unflattened_binding(
     declaring_scope: InstanceClass,
     ctx: FlatteningContext,
 ) -> None:
-    """Set the value of a placeholder for a model symbol from its modified declaration.
+    """Set value and dimensions of a model symbol placeholder from its modified declaration.
 
     The declaration is looked up in declaring_scope because a re-instantiated scope lacks
     its outer modifications.
@@ -1740,6 +1737,8 @@ def _resolve_unflattened_binding(
             update_parent_instance=False,
         )
         declared = cast(InstanceSymbol, instantiated)
+    symbol.dimensions = [list(dims) for dims in declared.dimensions]
+    symbol.dimension_scope = declared.dimension_scope
     if _within_incomplete(declared) or _in_nested_package(declared):
         # Names in the binding would resolve to unmodified defaults, so keep only a literal
         symbol.type = declared.type
@@ -1757,14 +1756,17 @@ def _resolve_unflattened_binding(
         ctx = replace(ctx, early_constant=True)
     if ast.is_enumeration(declared.type) or _builtin_leaf_symbol(declared.type) is not None:
         early = copy.copy(declared)
+        prefix = symbol.name.rpartition(".")[0]
         try:
+            if symbol.dimension_scope is not None:
+                owner = cast(InstanceClass, declared.parent_instance)
+                _resolve_dimensions(symbol, owner, prefix, ctx)
             _resolve_modifications(early, ctx)
         except ModelicaError:
             return  # Re-instantiating a scope can reject valid nested modifications
         value = early.value
         # Only literals are kept: names in the binding need not be flat symbol names
         symbols = ChainMap(ctx.flat_class.symbols, ctx.placeholders)
-        prefix = symbol.name.rpartition(".")[0]
         folded = _fold_flat_value(value, symbols, {symbol.name}, prefix)
         if folded is not None:
             symbol.value = folded

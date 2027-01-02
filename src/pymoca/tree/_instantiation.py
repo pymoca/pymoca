@@ -803,6 +803,7 @@ def _instantiate_symbol(
         return
 
     modification_environment = symbol.modification_environment
+    redeclares = _own_redeclares(symbol)
     _apply_redeclares(symbol, modification_environment, guard=guard, opts=opts)
 
     if isinstance(symbol.type, ast.ComponentRef):
@@ -838,6 +839,7 @@ def _instantiate_symbol(
         if cached_type is not None:
             symbol.type = _clone_type_instance(cached_type, symbol)
             _copy_symbol_contents(symbol)
+            _apply_redeclared_dimensions(symbol, redeclares)
             symbol.instantiation_state = InstantiationState.FULL
             return
 
@@ -851,6 +853,7 @@ def _instantiate_symbol(
     )
     symbol.type = new_type
     _copy_symbol_contents(symbol)
+    _apply_redeclared_dimensions(symbol, redeclares)
 
     # Per MLS 5.6.2 (p67): instance identifiers use component names along
     # the instance path; reparent type class under its symbol so the parent
@@ -1369,6 +1372,21 @@ def _check_and_preserve_prefixes(
         for p in [orig_conn, new_var if new_var is not None else orig_var, orig_caus]
         if p is not None
     ]
+
+
+def _apply_redeclared_dimensions(
+    symbol: InstanceSymbol, redeclares: list[ast.ClassModificationArgument]
+) -> None:
+    """Replace the dimensions of symbol by those of the outermost redeclare stating any (MLS 7.3)"""
+    for redeclare in reversed(redeclares):
+        assert isinstance(redeclare.value, ast.ComponentClause)
+        dimensions = redeclare.value.symbol_list[0].dimensions
+        dims = [dim for level in dimensions for dim in level]
+        if all(isinstance(dim, ast.Primary) and dim.value is None for dim in dims):
+            continue
+        symbol.dimensions = dimensions
+        symbol.dimension_scope = redeclare.scope
+        return
 
 
 def _canon_class(c: ast.Class | InstanceClass) -> ast.Class:

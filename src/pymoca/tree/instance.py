@@ -38,6 +38,8 @@ class InstanceElement:
     redeclared_by: ast.ClassModificationArgument | None = None
     # Lacks outer modifiers or a record binding, so its values can be unmodified defaults
     incomplete = False
+    # Where to look up names in dimensions that a redeclaration states
+    dimension_scope: ast.Class | None = None
 
     def __init__(
         self,

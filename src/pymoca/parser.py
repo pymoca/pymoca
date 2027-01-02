@@ -1211,10 +1211,13 @@ class ASTListener(ModelicaListener):
         clause.type.__dict__.update(self.ast[ctx.type_specifier()].__dict__)
         assert self.comp_clause is not None
         if ctx.array_subscripts() is not None:
-            clause.dimensions = [self.ast[ctx.array_subscripts()]]
+            type_dims = self.ast[ctx.array_subscripts()]
             for sym in self.comp_clause.symbol_list:
                 s = self.class_node.symbols[sym.name]
-                s.dimensions = clause.dimensions
+                # A symbol without its own subscripts still shares the clause's default
+                own_dims = [] if s.dimensions is clause.dimensions else s.dimensions[0]
+                s.dimensions = [own_dims + type_dims]
+            clause.dimensions = [type_dims]
 
         # We make sure that all references to the objects are unique per
         # symbol making copies. Note that if there is only one symbol in the

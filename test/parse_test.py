@@ -191,6 +191,29 @@ def test_basemodelica_hierarchical():
     assert found_y_equation
 
 
+def test_array_dimensions_on_type_and_name():
+    """Subscripts on the name come before those on the type (MLS 10.1)."""
+    ast_tree = parser.parse(
+        """
+    model M
+        Real[3, 2] a, b[4, 5], c[6];
+        Real[7] d[8], e;
+        Real f, g[9];
+    end M;"""
+    )
+    symbols = ast_tree.classes["M"].symbols
+    dims = {n: [[d.value for d in level] for level in s.dimensions] for n, s in symbols.items()}
+    assert dims == {
+        "a": [[3, 2]],
+        "b": [[4, 5, 3, 2]],
+        "c": [[6, 3, 2]],
+        "d": [[8, 7]],
+        "e": [[7]],
+        "f": [[None]],
+        "g": [[9]],
+    }
+
+
 def test_signed_expression():
     """Test that both + and - prefix operators work in expressions"""
     txt = """
