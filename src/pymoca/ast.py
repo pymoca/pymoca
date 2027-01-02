@@ -535,6 +535,8 @@ class Symbol(Node):
 
     # Rarely set, so a class default keeps instance dicts small
     constraining_clause: ConstrainingClause | None = None
+    # Declared as a redeclare element, which replaces the inherited one
+    redeclare: bool = False
 
     def __init__(self, **kwargs):
         # pylint: disable=invalid-name

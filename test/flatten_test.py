@@ -1087,6 +1087,92 @@ def test_dimension_member_of_component_inherited_twice():
     assert [_dim(flat, name) for name in ("c.x", "c.y")] == [3, 1]
 
 
+@pytest.mark.parametrize(
+    "sensor, names",
+    [
+        ("extends A; parameter Integer m = 3; Real x[m];", "px"),
+        ("extends A; extends B;", "pq"),
+        ("extends Both; parameter Integer m = 3; Real x[m];", "pqx"),
+        ("extends A(m = 4); extends B(m = 4);", "pq"),
+    ],
+    ids=["local", "two_extends", "nested", "extends_modifier"],
+)
+def test_modifier_of_element_declared_twice(sensor, names):
+    """A modifier applies to an element that is also inherited, or inherited twice (MLS 7.1)."""
+    flat = _flatten_inline(
+        f"""
+    model A parameter Integer m = 3; Real p[m]; end A;
+    model B parameter Integer m = 3; Real q[m]; end B;
+    model Both extends A; extends B; end Both;
+    model Sensor {sensor} end Sensor;
+    model M Sensor s(m = 5); end M;""",
+        "M",
+    )
+    assert flat.symbols["s.m"].value == 5
+    assert {name: _dim(flat, "s." + name) for name in names} == dict.fromkeys(names, 5)
+
+
+def test_package_redeclare_of_element_declared_twice():
+    """A redeclared package applies to each inherited declaration of it."""
+    flat = _flatten_inline(
+        """
+    package Partial
+        replaceable partial function f input Real u; output Real y; end f;
+    end Partial;
+    package Water
+        extends Partial;
+        redeclare function f input Real u; output Real y; algorithm y := 2 * u; end f;
+    end Water;
+    model A replaceable package Medium = Partial; Real p = Medium.f(1); end A;
+    model B replaceable package Medium = Partial; Real q = Medium.f(1); end B;
+    model Pipe extends A; extends B; end Pipe;
+    model M Pipe s(redeclare package Medium = Water); end M;""",
+        "M",
+    )
+    assert set(flat.functions) == {"Water.f"}
+
+
+def test_attribute_modifier_of_element_declared_twice():
+    """An attribute modifier applies to both declarations of an element."""
+    flat = _flatten_inline(
+        """
+    model A Real x(start = 1); end A;
+    model B extends A; Real x(start = 1); end B;
+    model M B b(x(start = 5)); end M;""",
+        "M",
+    )
+    assert flat.symbols["b.x"].start == 5
+
+
+def test_modifier_of_redeclared_element_skips_replaced():
+    """A modifier of a member that only the redeclared type has is not applied to the old type."""
+    flat = _flatten_inline(
+        """
+    model P Real a; end P;
+    model Q extends P; Real b; end Q;
+    model A replaceable P p; end A;
+    model B extends A; redeclare Q p; end B;
+    model M B c(p(b(start = 2))); end M;""",
+        "M",
+    )
+    assert flat.symbols["c.p.b"].start == 2
+
+
+@pytest.mark.parametrize("sensor", ["extends A; extends B;", "extends A(k = 1); extends B;"])
+def test_unknown_modifier_with_element_declared_twice(sensor):
+    """A modifier of an element that no extends declares is still an error."""
+    modifier = "" if "k" in sensor else "(k = 1)"
+    with pytest.raises(tree.ModelicaSemanticError, match='modify symbol "k"'):
+        _flatten_inline(
+            f"""
+        model A parameter Integer m = 3; end A;
+        model B parameter Integer m = 3; end B;
+        model Sensor {sensor} end Sensor;
+        model M Sensor s{modifier}; end M;""",
+            "M",
+        )
+
+
 def test_dimension_parameter_inherited_two_levels():
     """A dimension through a parameter inherited two extends deep takes its modified value."""
     flat = _flatten_inline(

@@ -1163,6 +1163,8 @@ class ASTListener(ModelicaListener):
                     sym.outer = True
                 if ctx.FINAL() is not None:
                     sym.final = True
+                if ctx.REDECLARE() is not None:
+                    sym.redeclare = True
         else:
             self.ast[ctx] = self.ast[ctx.class_elem]
 
@@ -1177,6 +1179,8 @@ class ASTListener(ModelicaListener):
                     sym.outer = True
                 if ctx.FINAL() is not None:
                     sym.final = True
+                if ctx.REDECLARE() is not None:
+                    sym.redeclare = True
         else:
             self.ast[ctx] = self.ast[ctx.class_elem]
         self.ast[ctx].replaceable = True
